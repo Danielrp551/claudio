@@ -390,3 +390,71 @@ func TestRejoiningKeepsTheNameOthersSee(t *testing.T) {
 		t.Errorf("the local configuration should keep the membership's name:\n%s", raw)
 	}
 }
+
+// TestAStoppedConnectorIsReportedAsStopped covers a connector that died without
+// cleaning up, which is what closing its window does. Its status file and its
+// control address stay on disk.
+//
+// Found in the first test between two physical machines. status printed the
+// last snapshot as though it were current, a dead process listed as ready and a
+// relay "retrying", and pending failed with a low level dialling error naming a
+// pipe that no longer existed. Neither told the person the one thing they
+// needed: the connector is not running, start it.
+func TestAStoppedConnectorIsReportedAsStopped(t *testing.T) {
+	dir, err := os.MkdirTemp("", "claudio-e2e-stopped-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	platform := ccpeer.Platform()
+	gone, err := platform.NewLocalPath("claudio-ctl")
+	if err != nil {
+		t.Fatalf("NewLocalPath: %v", err)
+	}
+	files := map[string]string{
+		"config.json":  `{"workspace":"acme","relay":"ws://127.0.0.1:1/connect","person":"alice","expose":["only-one"]}`,
+		"control.addr": gone,
+		"status.json": `{"workspace":"acme","platform":"windows","verified":true,` +
+			`"transport":{"Connected":false,"EverConnected":true,"Detail":"EOF"},` +
+			`"nativePeers":[{"name":"ws-acme","pid":4242,"ready":true}]}`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatalf("WriteFile %s: %v", name, err)
+		}
+	}
+
+	run := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(context.Background(), claudioBinary, args...)
+		cmd.Env = append(os.Environ(), "CLAUDIO_CONFIG_DIR="+dir)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	out, _ := run("status")
+	if !strings.Contains(out, "not running") {
+		t.Errorf("status should say the connector is not running, got:\n%s", out)
+	}
+	if strings.Contains(out, "ready") || strings.Contains(out, "retrying") {
+		t.Errorf("status should not present a dead connector's last snapshot as current, got:\n%s", out)
+	}
+
+	for _, args := range [][]string{{"pending"}, {"approve", "x"}, {"drop", "x"}} {
+		out, err := run(args...)
+		if err == nil {
+			t.Errorf("claudio %s should fail without a connector", args[0])
+		}
+		if !strings.Contains(out, "not running") || !strings.Contains(out, "claudio daemon") {
+			t.Errorf("claudio %s should say the connector is not running and how to start it, got:\n%s", args[0], out)
+		}
+	}
+
+	out, err = run("unexpose", "only-one")
+	if err != nil {
+		t.Fatalf("unexpose: %v\n%s", err, out)
+	}
+	if strings.TrimSpace(out) == "sharing" {
+		t.Errorf("unexpose of the last session should say nothing is shared, got %q", out)
+	}
+}

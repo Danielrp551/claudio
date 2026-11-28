@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -327,13 +329,20 @@ type ControlClient struct {
 	path string
 }
 
+// ErrNotRunning means no connector answers on this machine. It is what a
+// person needs to hear, so it says what to do rather than what failed.
+var ErrNotRunning = errors.New(`the connector is not running, start it with "claudio daemon"`)
+
 // DialControl connects to the connector whose address is written at addressPath.
 func DialControl(addressPath string, platform interface {
 	Dial(ctx context.Context, path string) (net.Conn, error)
 }) (*ControlClient, error) {
 	raw, err := os.ReadFile(addressPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotRunning
+	}
 	if err != nil {
-		return nil, fmt.Errorf("daemon: the connector does not appear to be running: %w", err)
+		return nil, fmt.Errorf("daemon: reading the connector's address: %w", err)
 	}
 	return &ControlClient{platform: platform, path: string(raw)}, nil
 }
@@ -345,6 +354,13 @@ func (c *ControlClient) Call(ctx context.Context, req ControlRequest) (ControlRe
 
 	conn, err := c.platform.Dial(ctx, c.path)
 	if err != nil {
+		// A connector that died without cleaning up leaves its address behind,
+		// so finding the file proves nothing. An endpoint that no longer exists,
+		// or a socket nobody listens on, is that case. Anything else, such as a
+		// permission refusal, is a different problem and is reported as itself.
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+			return ControlResponse{}, ErrNotRunning
+		}
 		return ControlResponse{}, fmt.Errorf("daemon: reaching the connector: %w", err)
 	}
 	defer func() { _ = conn.Close() }()

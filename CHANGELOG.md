@@ -48,6 +48,12 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A connector that died without cleaning up is reported as not running.
+  `status` used to print its last snapshot as current, with a dead process
+  listed as ready, and `pending`, `approve` and `drop` failed with a low level
+  dialling error. All of them now say the connector is not running and how to
+  start it. `unexpose` of the last session says nothing is shared rather than
+  printing a bare "sharing".
 - A held message that is approved arrives framed as `source`. It used to arrive
   as `collaborator` whatever anybody else had said, so approving gave a held
   person less caution than a person who was never held.

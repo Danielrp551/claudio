@@ -429,7 +429,7 @@ func runExpose(_ context.Context, env Env, args []string) error {
 	if err := cfg.Save(); err != nil {
 		return err
 	}
-	fmt.Fprintf(env.Stdout, "sharing %s\n", strings.Join(cfg.Expose, ", "))
+	fmt.Fprintln(env.Stdout, describeSharing(cfg.Expose))
 	return nil
 }
 
@@ -463,7 +463,7 @@ func runUnexpose(_ context.Context, env Env, args []string) error {
 	if err := cfg.Save(); err != nil {
 		return err
 	}
-	fmt.Fprintf(env.Stdout, "sharing %s\n", strings.Join(cfg.Expose, ", "))
+	fmt.Fprintln(env.Stdout, describeSharing(cfg.Expose))
 	return nil
 }
 
@@ -661,7 +661,22 @@ func runSessions(_ context.Context, env Env, _ []string) error {
 //
 // It carries a specific burden. Several processes named claudio in a task
 // manager make people suspicious, so this has to say what each one is for.
-func runStatus(_ context.Context, env Env, _ []string) error {
+func runStatus(ctx context.Context, env Env, _ []string) error {
+	// The status file is a snapshot the connector rewrites while it runs, and a
+	// connector that dies without cleaning up leaves its last one behind. Shown
+	// as is, that reads as a live process that is ready and a relay that is being
+	// retried. So the connector is asked first, and a snapshot nobody is keeping
+	// current is described for what it is.
+	if _, err := callConnector(ctx, daemon.ControlRequest{Op: daemon.ControlStatus}); errors.Is(err, daemon.ErrNotRunning) {
+		fmt.Fprintln(env.Stdout, "the connector is not running")
+		if when, ok := statusWrittenAt(); ok {
+			fmt.Fprintf(env.Stdout, "it last reported at %s and did not shut down cleanly\n",
+				when.Format("2006-01-02 15:04:05"))
+		}
+		fmt.Fprintln(env.Stdout, "start it with \"claudio daemon\"")
+		return nil
+	}
+
 	status, err := readStatus()
 	if err != nil {
 		// Not an error to report. A connector that is not running is a perfectly
@@ -794,6 +809,28 @@ func loadIdentity() (*identity.Identity, error) {
 		return nil, err
 	}
 	return identity.LoadOrCreate(path)
+}
+
+// statusWrittenAt says when the connector last wrote its status, if it ever did.
+func statusWrittenAt() (time.Time, bool) {
+	path, err := config.Path(config.FileStatus)
+	if err != nil {
+		return time.Time{}, false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}
+
+// describeSharing says what this machine shares, including that it shares
+// nothing, which used to print as a bare "sharing".
+func describeSharing(expose []string) string {
+	if len(expose) == 0 {
+		return "sharing no sessions now"
+	}
+	return "sharing " + strings.Join(expose, ", ")
 }
 
 func readStatus() (daemon.Status, error) {
