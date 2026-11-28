@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,7 +66,7 @@ func OpenStore(path string) (*Store, error) {
 		Sessions:    map[string]*Session{},
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := readStoreFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
 	}
@@ -139,7 +138,7 @@ func (s *Store) reloadLocked() error {
 
 	s.stampLocked()
 
-	raw, err := os.ReadFile(s.path)
+	raw, err := readStoreFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -214,25 +213,41 @@ func (s *Store) persistLocked() error {
 	return nil
 }
 
-// installStore renames the finished file over the old one, retrying a refusal
-// that is about timing rather than about the data.
+// installStore renames the finished file over the old one.
 //
 // Windows refuses to replace a file while somebody else has it open, and a
-// reader halfway through opening it is enough. That refusal arrives as a
-// permission error, and it is transient: the same rename a few milliseconds
-// later succeeds. Treating it as final would mean losing a write for a reason
-// that has nothing to do with what was being written, which is what CI caught
-// with eight writers going at one workspace at once.
-//
-// The retries cost nothing on the Unix platforms, where a rename over an open
-// file has always been allowed and this loop runs exactly once.
+// reader halfway through opening it is enough. Treating that as final would
+// mean losing a write for a reason that has nothing to do with what was being
+// written, which is what CI caught with eight writers going at one workspace at
+// once.
 func installStore(from, to string) error {
+	return retryTransient(func() error { return os.Rename(from, to) })
+}
+
+// readStoreFile reads the store, waiting out the same refusal from the other
+// side. A reader that opens the file while another process is replacing it gets
+// a sharing violation on Windows. The rename half was retried and this half was
+// not, so a reader arriving at the wrong millisecond gave up, and when it was
+// the reread inside a write, the write was lost with it. CI caught it as seven
+// invitations surviving out of eight, the same symptom as the rename, through
+// the other door.
+func readStoreFile(path string) ([]byte, error) {
+	var raw []byte
+	err := retryTransient(func() error {
+		var err error
+		raw, err = os.ReadFile(path)
+		return err
+	})
+	return raw, err
+}
+
+// retryTransient runs op until it succeeds, fails for a reason a retry will not
+// change, or has been refused for about a second and a quarter. Outside Windows
+// no refusal is transient, so op runs exactly once.
+func retryTransient(op func() error) error {
 	var err error
 	for attempt := range 25 {
-		if err = os.Rename(from, to); err == nil {
-			return nil
-		}
-		if !errors.Is(err, fs.ErrPermission) {
+		if err = op(); err == nil || !transientFileError(err) {
 			return err
 		}
 		// Short and growing. The holder is closing a file, not doing work.

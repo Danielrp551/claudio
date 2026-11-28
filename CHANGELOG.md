@@ -53,6 +53,10 @@ All notable changes to this project are recorded here. The format follows
   with `--as` was not applied. The owner's own machine always takes this path,
   and it used to report a name that no other member ever saw, so
   `claudio trust <that name>` on the other side matched nobody.
+- Reading the workspace store on Windows waits out the sharing violation a
+  reader meets while another process is replacing the file, as the rename
+  already did. A reader arriving at the wrong millisecond gave up, and when it
+  was the reread inside a write, that write was lost.
 - One message size limit, checked where a message enters, with an error that
   names it. There were six along the path and the lowest closed the connection
   rather than answering, so a large message failed with "broken pipe" and no
