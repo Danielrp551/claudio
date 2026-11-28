@@ -432,7 +432,10 @@ func TestAStoppedConnectorIsReportedAsStopped(t *testing.T) {
 		return string(out), err
 	}
 
-	out, _ := run("status")
+	out, err := run("status")
+	if err == nil {
+		t.Error("status should exit non zero when the connector is not running, as pending does")
+	}
 	if !strings.Contains(out, "not running") {
 		t.Errorf("status should say the connector is not running, got:\n%s", out)
 	}

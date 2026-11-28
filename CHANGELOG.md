@@ -48,6 +48,14 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A message to somebody whose connector just stopped is accepted and held by
+  the relay. A session that left the roster used to be forgotten at once,
+  unless this machine's own connection had happened to drop before, so the
+  same send was accepted or refused depending on an accident.
+- A message to a revoked member is refused at the sender, with the reason. It
+  was accepted there and refused only by the relay, in a log nobody reads.
+- `status` exits with code one when the connector is not running, as
+  `pending` already did.
 - A message that cannot be delivered yet waits and is retried, instead of being
   dropped. A message sent while the receiving connector was stopped was handed
   over by the relay the moment the connector came up, before it knew which

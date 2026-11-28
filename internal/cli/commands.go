@@ -674,18 +674,17 @@ func runStatus(ctx context.Context, env Env, _ []string) error {
 				when.Format("2006-01-02 15:04:05"))
 		}
 		fmt.Fprintln(env.Stdout, "start it with \"claudio daemon\"")
-		return nil
+		// Said in plain words above, and still a failure for a script. pending
+		// already exits one in this state, and two commands answering the same
+		// question with different codes is a trap for anybody who checks.
+		return ErrReported
 	}
 
 	status, err := readStatus()
 	if err != nil {
-		// Not an error to report. A connector that is not running is a perfectly
-		// ordinary thing for status to find, and telling the person how to start
-		// it is more useful than a non zero exit code.
-		//
 		fmt.Fprintln(env.Stdout, "the connector does not appear to be running")
 		fmt.Fprintln(env.Stdout, "start it with \"claudio daemon\"")
-		return nil //nolint:nilerr // the absence of a status file is a state, not a failure
+		return ErrReported
 	}
 
 	fmt.Fprintf(env.Stdout, "workspace     %s\n", cmpOr(status.Workspace, "none"))

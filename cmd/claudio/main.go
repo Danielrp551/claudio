@@ -50,6 +50,8 @@ func run() int {
 	case errors.Is(err, cli.ErrUsage):
 		fmt.Fprint(os.Stderr, cli.Usage)
 		return 2
+	case errors.Is(err, cli.ErrReported):
+		return 1
 	default:
 		fmt.Fprintln(os.Stderr, "claudio:", err)
 		return 1

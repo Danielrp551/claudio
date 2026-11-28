@@ -46,6 +46,12 @@ Other:
 // ErrUsage asks the caller to print the usage text and exit with code two.
 var ErrUsage = errors.New("usage")
 
+// ErrReported means the command already told the person what happened, and
+// asks the caller to exit with code one without saying it again. It is what lets
+// status describe a stopped connector in plain words and still fail for a
+// script that checks the exit code.
+var ErrReported = errors.New("already reported")
+
 // ErrNotImplemented marks a command whose surface is defined but whose body is
 // not written yet. Returning it keeps the command list honest, because a command
 // either works or says plainly that it does not.

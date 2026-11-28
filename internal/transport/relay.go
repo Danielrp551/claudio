@@ -232,6 +232,14 @@ func (c *RelayClient) Send(ctx context.Context, msg daemon.Outbound) error {
 	if !recipient.Identity.Valid() {
 		return fmt.Errorf("transport: the owner of %q has no usable identity", msg.To)
 	}
+	// A revoked member leaves the roster like somebody who stepped away, so
+	// their sessions end up in lastKnown too. The relay refuses an envelope for
+	// them before queueing it, but that refusal only reaches a log, and the
+	// sender would have been told the message was accepted. An older relay that
+	// sends no status is treated as active, as it always was.
+	if recipient.Status != "" && recipient.Status != workspace.StatusActive {
+		return fmt.Errorf("transport: %s is no longer a member of this workspace", recipient.Person)
+	}
 	if conn == nil {
 		return errors.New("transport: not connected to the relay")
 	}
@@ -510,6 +518,17 @@ func (c *RelayClient) applyRoster(msg relay.Message) {
 	}
 
 	c.mu.Lock()
+	// A session that leaves the roster is somebody who stepped away, and the
+	// relay holds a message for them. Keeping it in lastKnown is what lets that
+	// message be addressed at all. This used to happen only when this client's
+	// own connection dropped, so a member who left while this client stayed
+	// connected became unknown at once, and the first message sent to them was
+	// refused.
+	for id, old := range c.sessions {
+		if _, still := sessions[id]; !still {
+			c.lastKnown[id] = old
+		}
+	}
 	c.members = members
 	c.sessions = sessions
 	c.mu.Unlock()

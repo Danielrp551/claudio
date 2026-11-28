@@ -317,3 +317,96 @@ func TestAMemberAddressIsNotASessionName(t *testing.T) {
 		t.Errorf("an empty destination became %q", got)
 	}
 }
+
+// TestAMessageToSomebodyWhoJustLeftIsQueued is test 5.3-quater between the
+// laptop and the PC. The PC's connector stopped while the laptop's stayed up,
+// the roster update removed the PC's session, and a send half a minute later
+// was refused with "not a session this workspace knows". The relay would have
+// held it.
+//
+// lastKnown, which exists for exactly this, was only filled when this client's
+// own connection dropped. The first 5.3 was accepted only because the laptop had
+// lost its connection a few minutes earlier, by accident, which is what put the
+// PC's session there.
+func TestAMessageToSomebodyWhoJustLeftIsQueued(t *testing.T) {
+	f := newFixture(t)
+
+	alice := f.dial(t, f.alice, "alice", "alice-machine")
+	bob := f.dial(t, f.bob, "bob", "bob-machine")
+	bob.Expose([]daemon.ExposedSession{{ID: "bob-api", Name: "api", Status: "idle"}})
+	target := waitForRoster(t, alice, "api")
+
+	if err := bob.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for len(alice.Roster()) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("bob never left alice's roster: %+v", alice.Roster())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const text = "te escribo con tu conector apagado"
+	if err := alice.Send(ctx, daemon.Outbound{
+		To: target.ID, Text: text, FromSession: "alice-web", FromMode: "prompting", MsgID: "q-1",
+	}); err != nil {
+		t.Fatalf("Send to somebody who just left: %v", err)
+	}
+
+	back := f.dial(t, f.bob, "bob", "bob-machine")
+	select {
+	case got := <-back.Deliveries():
+		if got.Text != text {
+			t.Errorf("Text = %q, want %q", got.Text, text)
+		}
+	case <-ctx.Done():
+		t.Fatal("the queued message never reached bob when he came back")
+	}
+}
+
+// TestNothingIsAcceptedForSomebodyWhoWasRevoked closes the risk the PC session
+// raised about keeping departed sessions in lastKnown. A revoked member leaves
+// the roster too, and must not become somebody a message can be queued for.
+//
+// The relay already refuses an envelope for a member who is not active, before
+// queueing anything. What this pins down is the sender's side: the send is
+// refused at once, rather than accepted here and refused where nobody sees it.
+func TestNothingIsAcceptedForSomebodyWhoWasRevoked(t *testing.T) {
+	f := newFixture(t)
+
+	alice := f.dial(t, f.alice, "alice", "alice-machine")
+	bob := f.dial(t, f.bob, "bob", "bob-machine")
+	bob.Expose([]daemon.ExposedSession{{ID: "bob-api", Name: "api", Status: "idle"}})
+	target := waitForRoster(t, alice, "api")
+
+	bobMember, err := f.store.MemberBySigning(mustWorkspaceID(t, f), f.bob.Public().Signing)
+	if err != nil {
+		t.Fatalf("MemberBySigning: %v", err)
+	}
+	if err := f.store.Revoke(bobMember.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	// Bob leaving is what a revocation looks like from alice's side.
+	if err := bob.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for len(alice.Roster()) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("bob never left alice's roster: %+v", alice.Roster())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = alice.Send(ctx, daemon.Outbound{
+		To: target.ID, Text: "ya no estas", FromSession: "alice-web", FromMode: "prompting", MsgID: "r-1",
+	})
+	if err == nil {
+		t.Fatal("a message for a revoked member was accepted")
+	}
+}
