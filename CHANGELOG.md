@@ -48,6 +48,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A revoked member is cut off at once, even while connected. Membership was
+  checked at the handshake only, so a connection opened before the revocation
+  kept receiving rosters and its envelopes were still forwarded. Membership is
+  now checked on every message the relay reads, before every roster it sends,
+  and again before forwarding an envelope.
 - A message to somebody whose connector just stopped is accepted and held by
   the relay. A session that left the roster used to be forgotten at once,
   unless this machine's own connection had happened to drop before, so the

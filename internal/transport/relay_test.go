@@ -410,3 +410,85 @@ func TestNothingIsAcceptedForSomebodyWhoWasRevoked(t *testing.T) {
 		t.Fatal("a message for a revoked member was accepted")
 	}
 }
+
+// TestARevokedMemberIsCutOffAtOnce is test 6.2 between the laptop and the PC.
+// The owner revoked the PC while its connector was connected. The relay noticed,
+// logging "could not record exposed sessions" every two seconds, and kept the
+// connection open. A revoked member who keeps a connection keeps receiving
+// rosters, which say who is online, and the relay only checked that a sender
+// existed, not that they were still a member, so an envelope from them would
+// still be forwarded.
+func TestARevokedMemberIsCutOffAtOnce(t *testing.T) {
+	f := newFixture(t)
+
+	alice := f.dial(t, f.alice, "alice", "alice-machine")
+	bob := f.dial(t, f.bob, "bob", "bob-machine")
+	alice.Expose([]daemon.ExposedSession{{ID: "alice-web", Name: "web", Status: "idle"}})
+	bob.Expose([]daemon.ExposedSession{{ID: "bob-api", Name: "api", Status: "idle"}})
+	target := waitForRoster(t, bob, "web")
+	waitForRoster(t, alice, "api")
+
+	bobMember, err := f.store.MemberBySigning(mustWorkspaceID(t, f), f.bob.Public().Signing)
+	if err != nil {
+		t.Fatalf("MemberBySigning: %v", err)
+	}
+	if err := f.store.Revoke(bobMember.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	// Bob publishes his sessions again, as every connector does on each poll,
+	// which is the moment the relay talks to him after the revocation.
+	bob.Expose([]daemon.ExposedSession{{ID: "bob-api", Name: "api", Status: "idle"}})
+
+	deadline := time.Now().Add(10 * time.Second)
+	for bob.Health().Connected {
+		if time.Now().After(deadline) {
+			t.Fatal("the relay kept a revoked member connected")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Whatever bob still manages to hand over must not reach alice.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = bob.Send(ctx, daemon.Outbound{
+		To: target.ID, Text: "sigo aqui", FromSession: "bob-api", FromMode: "prompting", MsgID: "x-1",
+	})
+	select {
+	case got := <-alice.Deliveries():
+		t.Fatalf("a revoked member's message reached alice: %q", got.Text)
+	case <-ctx.Done():
+	}
+}
+
+// TestARevokedMembersFirstEnvelopeIsNotForwarded is the sharpest form of the
+// same defect, confirmed with a probe before the fix: revoked, and the very
+// next thing the member does is send. Nothing comes before it that could cut
+// the connection, so the envelope itself has to be refused.
+func TestARevokedMembersFirstEnvelopeIsNotForwarded(t *testing.T) {
+	f := newFixture(t)
+
+	alice := f.dial(t, f.alice, "alice", "alice-machine")
+	bob := f.dial(t, f.bob, "bob", "bob-machine")
+	alice.Expose([]daemon.ExposedSession{{ID: "alice-web", Name: "web", Status: "idle"}})
+	target := waitForRoster(t, bob, "web")
+
+	bobMember, err := f.store.MemberBySigning(mustWorkspaceID(t, f), f.bob.Public().Signing)
+	if err != nil {
+		t.Fatalf("MemberBySigning: %v", err)
+	}
+	if err := f.store.Revoke(bobMember.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = bob.Send(ctx, daemon.Outbound{
+		To: target.ID, Text: "sigo aqui tras la expulsion", FromSession: "bob-api", FromMode: "prompting", MsgID: "x-2",
+	})
+	select {
+	case got := <-alice.Deliveries():
+		t.Fatalf("a revoked member's first envelope reached alice: %q", got.Text)
+	case <-ctx.Done():
+	}
+}

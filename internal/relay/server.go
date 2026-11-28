@@ -201,6 +201,17 @@ func (s *Server) serve(ctx context.Context, c *client) error {
 			return err
 		}
 
+		// Membership is checked on every message, not only at the handshake.
+		// A revocation is written by another process into the shared store, and
+		// a connection opened before it used to carry on: the member kept
+		// receiving rosters, which say who is online, and their envelopes were
+		// still forwarded. A connector publishes its sessions on every poll, so
+		// this cuts a revoked member off within one poll interval.
+		if !s.stillMember(c) {
+			s.cutOff(c)
+			return errMembershipEnded
+		}
+
 		switch msg.Type {
 		case TypeSessions:
 			s.handleSessions(ctx, c, msg)
@@ -244,8 +255,10 @@ func (s *Server) handleEnvelope(ctx context.Context, c *client, msg Message) {
 		return
 	}
 
+	// The read loop has already checked, and this checks again where it matters
+	// most: nothing from somebody who is no longer a member is forwarded.
 	sender, err := s.store.Member(c.memberID)
-	if err != nil {
+	if err != nil || !sender.Active() {
 		return
 	}
 
@@ -334,8 +347,29 @@ func (s *Server) broadcastRoster(ctx context.Context, workspaceID string) {
 	s.mu.Unlock()
 
 	for _, c := range clients {
+		// A roster says who is online and what they share, which is exactly
+		// what a revoked member must stop seeing.
+		if !s.stillMember(c) {
+			s.cutOff(c)
+			continue
+		}
 		s.sendRoster(ctx, c)
 	}
+}
+
+// errMembershipEnded ends the serving loop of a member who was revoked.
+var errMembershipEnded = errors.New("relay: the membership ended")
+
+// stillMember reports whether the member behind a connection is still active.
+func (s *Server) stillMember(c *client) bool {
+	m, err := s.store.Member(c.memberID)
+	return err == nil && m.Active()
+}
+
+// cutOff closes the connection of a member whose membership ended.
+func (s *Server) cutOff(c *client) {
+	s.log.Info("disconnected a member whose membership ended", "member", c.memberID)
+	_ = c.conn.Close(websocket.StatusPolicyViolation, "membership revoked")
 }
 
 func (s *Server) register(c *client) {
