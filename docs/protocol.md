@@ -3,6 +3,15 @@
 Everything here was verified against **Claude Code 2.1.269**, on Windows 11 and on Linux under WSL2,
 during September 2026. Where something is inferred rather than verified, it says so.
 
+**Re-verified against Claude Code 2.1.332** on 27 November 2026, on Windows 11 and on Linux under
+WSL2, with a relay between them. The record schema, `peerProtocol` 1 and `msgV` 1 are unchanged. New
+fields appeared that nothing here depends on: `nameSince`, `statusUpdatedAt`, `asksForConvertedSkills`,
+`bridgeSessionId`, and `tmux` on Linux. A ghost was listed as a native peer in both directions, a frame
+written with `SendMessage` reached the session on the other machine with the same `msg_id`, and a
+record left behind by a ghost killed outright was not listed. One thing changed for testing: 2.1.332
+writes no record until its first run onboarding has been completed, so the invalid API key trick below
+now also needs that onboarding marked as done.
+
 This document exists because the repository is self contained in English, see
 [ADR-0010](decisions/ADR-0010-english-as-repository-language.md), while the raw research notes are in
 Spanish outside the repository.
@@ -164,5 +173,6 @@ registry does not mean being operational.
 
 - **macOS.** No hardware was available. The schema there is inferred from documentation and from a
   third party implementation that read version 2.1.233. It is marked unverified rather than claimed.
-- **End to end delivery on Linux.** Verified at transport level only, because the probe session ran
-  with an invalid API key and could not render anything.
+- **A model answering on Linux.** Since 2.1.332 an incoming message is verified to appear inside the
+  Linux conversation, framed. The session had an invalid API key, so no model ever read and answered
+  one there.
