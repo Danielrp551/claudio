@@ -356,6 +356,15 @@ func runJoin(ctx context.Context, env Env, args []string) error {
 		return fmt.Errorf("claudio: reading the answer: %w", err)
 	}
 
+	// The membership's name is what every other member sees, so that is the one
+	// to report and to keep. It differs from the one asked for when this
+	// identity already belonged to the workspace, the owner's own machine being
+	// the usual case.
+	asked := cfg.Person
+	if out.Person != "" {
+		cfg.Person = out.Person
+	}
+
 	cfg.Workspace = out.Workspace
 	cfg.Relay = *relayURL
 	if err := cfg.Save(); err != nil {
@@ -363,6 +372,12 @@ func runJoin(ctx context.Context, env Env, args []string) error {
 	}
 
 	fmt.Fprintf(env.Stdout, "joined %s as %s\n", out.Workspace, cfg.Person)
+	if asked != cfg.Person {
+		fmt.Fprintf(env.Stdout, "  this identity already belonged to %s, so the name %q was not applied\n",
+			out.Workspace, asked)
+		fmt.Fprintf(env.Stdout, "  other members see you as %s, which is the name to use with \"claudio trust\"\n",
+			cfg.Person)
+	}
 	fmt.Fprintf(env.Stdout, "  your fingerprint is %s\n", out.Fingerprint)
 	fmt.Fprintf(env.Stdout, "  the workspace proposes trust level %q for you\n", out.Trust)
 	fmt.Fprintln(env.Stdout, "\nnext: \"claudio expose <session>\" to share a session, then \"claudio daemon\"")

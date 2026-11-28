@@ -26,6 +26,11 @@ type JoinResponse struct {
 	MemberID    string `json:"memberId"`
 	Trust       string `json:"trust"`
 	Fingerprint string `json:"fingerprint"`
+	// Person is the name stored with the membership, which is the one every
+	// other member sees. It differs from the name asked for when the identity
+	// already belonged to the workspace, because rejoining returns the existing
+	// membership unchanged. Empty from a relay older than this field.
+	Person string `json:"person,omitempty"`
 }
 
 // handleJoin redeems an invitation.
@@ -67,7 +72,12 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 			"asked", req.Workspace, "actual", ws.Slug)
 	}
 
-	s.log.Info("a member joined", "workspace", ws.Slug, "person", req.Person, "member", member.ID)
+	if member.Person != req.Person {
+		s.log.Info("a member rejoined under the name already stored",
+			"workspace", ws.Slug, "person", member.Person, "asked", req.Person, "member", member.ID)
+	} else {
+		s.log.Info("a member joined", "workspace", ws.Slug, "person", member.Person, "member", member.ID)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(JoinResponse{
@@ -76,6 +86,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		MemberID:    member.ID,
 		Trust:       member.Trust,
 		Fingerprint: member.Identity.Fingerprint(),
+		Person:      member.Person,
 	})
 }
 

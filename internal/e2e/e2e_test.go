@@ -324,3 +324,69 @@ func TestTrustPeerPassesTheTextThrough(t *testing.T) {
 		t.Errorf("at peer the text should be passed through, got:\n%s", framed)
 	}
 }
+
+// TestRejoiningKeepsTheNameOthersSee covers the owner joining their own
+// workspace from the machine that created it, which every real setup does,
+// because creating a workspace does not configure the connector.
+//
+// The membership already exists, so the relay hands it back unchanged. The bug
+// was that the command line, the local configuration and the relay log all
+// reported the name passed with --as, while every other member kept seeing the
+// name stored with the membership. Somebody following the manual then typed
+// "claudio trust <the name they were told> peer" on the other machine and it
+// matched nobody.
+func TestRejoiningKeepsTheNameOthersSee(t *testing.T) {
+	dir, err := os.MkdirTemp("", "claudio-e2e-rejoin-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	confDir := filepath.Join(dir, "conf")
+	if err := os.MkdirAll(confDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "config.json"), []byte(`{"person":"alice"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	storePath := filepath.Join(dir, "workspace.json")
+
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), claudioBinary, args...)
+		cmd.Env = append(os.Environ(), "CLAUDIO_CONFIG_DIR="+confDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("claudio %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+
+	run("workspace", "create", "acme", "--name", "Acme", "--store", storePath)
+	code := strings.TrimSpace(strings.SplitN(run("invite", "--workspace", "acme", "--store", storePath), "\n", 2)[0])
+
+	store, err := workspace.OpenStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	server := httptest.NewServer(relay.NewServer(store, quiet()).Handler())
+	defer server.Close()
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/connect"
+
+	out := run("join", code, "--relay", url, "--workspace", "acme", "--as", "laptop")
+
+	if !strings.Contains(out, "joined acme as alice") {
+		t.Errorf("join should report the name other members see, got:\n%s", out)
+	}
+	if !strings.Contains(out, "laptop") {
+		t.Errorf("join should say the requested name was not applied, got:\n%s", out)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(confDir, "config.json"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !strings.Contains(string(raw), `"person": "alice"`) {
+		t.Errorf("the local configuration should keep the membership's name:\n%s", raw)
+	}
+}

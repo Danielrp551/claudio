@@ -48,6 +48,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- Joining with an identity that already belongs to the workspace reports, keeps
+  and logs the name stored with the membership, and says when the one passed
+  with `--as` was not applied. The owner's own machine always takes this path,
+  and it used to report a name that no other member ever saw, so
+  `claudio trust <that name>` on the other side matched nobody.
 - One message size limit, checked where a message enters, with an error that
   names it. There were six along the path and the lowest closed the connection
   rather than answering, so a large message failed with "broken pipe" and no
