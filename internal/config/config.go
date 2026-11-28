@@ -25,6 +25,7 @@ const (
 	FileGhosts    = "ghosts.json"
 	FileStatus    = "status.json"
 	FileHeld      = "held.json"
+	FileWaiting   = "waiting.json"
 	FileWorkspace = "workspace.json"
 )
 

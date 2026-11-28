@@ -227,10 +227,10 @@ func (c *RelayClient) Send(ctx context.Context, msg daemon.Outbound) error {
 	c.mu.Unlock()
 
 	if !reachable {
-		return fmt.Errorf("transport: %q is not a session this workspace knows", msg.To)
+		return fmt.Errorf("transport: %q is not a session this workspace knows: %w", msg.To, daemon.ErrUndeliverable)
 	}
 	if !recipient.Identity.Valid() {
-		return fmt.Errorf("transport: the owner of %q has no usable identity", msg.To)
+		return fmt.Errorf("transport: the owner of %q has no usable identity: %w", msg.To, daemon.ErrUndeliverable)
 	}
 	// A revoked member leaves the roster like somebody who stepped away, so
 	// their sessions end up in lastKnown too. The relay refuses an envelope for
@@ -238,7 +238,7 @@ func (c *RelayClient) Send(ctx context.Context, msg daemon.Outbound) error {
 	// sender would have been told the message was accepted. An older relay that
 	// sends no status is treated as active, as it always was.
 	if recipient.Status != "" && recipient.Status != workspace.StatusActive {
-		return fmt.Errorf("transport: %s is no longer a member of this workspace", recipient.Person)
+		return fmt.Errorf("transport: %s is no longer a member of this workspace: %w", recipient.Person, daemon.ErrUndeliverable)
 	}
 	if conn == nil {
 		return errors.New("transport: not connected to the relay")
@@ -248,9 +248,10 @@ func (c *RelayClient) Send(ctx context.Context, msg daemon.Outbound) error {
 		Text:        msg.Text,
 		FromSession: msg.FromSession,
 		FromMode:    msg.FromMode,
-		ToSession:   sessionNamed(msg.To),
+		ToSession:   cmpOr(msg.ToSession, sessionNamed(msg.To)),
 		MsgID:       msg.MsgID,
 		Seq:         seq,
+		Kind:        msg.Kind,
 	}
 	plaintext, err := json.Marshal(payload)
 	if err != nil {
@@ -602,6 +603,7 @@ func (c *RelayClient) applyEnvelope(msg relay.Message) {
 		Text:          payload.Text,
 		FromMode:      safetext.Field(payload.FromMode),
 		MsgID:         payload.MsgID,
+		Kind:          safetext.Field(payload.Kind),
 		ProposedTrust: sender.Trust,
 		Workspace:     c.opts.Workspace,
 	}
@@ -622,4 +624,11 @@ func (c *RelayClient) memberBySigning(key ed25519.PublicKey) (relay.RosterMember
 		}
 	}
 	return relay.RosterMember{}, false
+}
+
+func cmpOr(v, fallback string) string {
+	if v != "" {
+		return v
+	}
+	return fallback
 }

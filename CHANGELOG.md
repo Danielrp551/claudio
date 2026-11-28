@@ -48,6 +48,16 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- Nothing a session was told was accepted is dropped in silence. It is
+  delivered, or it waits and is retried, or it is given up on and its sender is
+  told. A native peer outlives its session leaving the roster by five minutes,
+  so a relay restarting no longer changes the reply address of every message
+  (#27), and a message written meanwhile waits for the relay instead of being
+  logged and dropped. Waiting messages, in both directions, are kept on disk
+  and restored at startup (#30). A message given up on, on either machine,
+  produces a notice to the session that sent it, carried back through the relay
+  when the failure was on the other side (#31). A notice is never itself the
+  subject of a notice.
 - A revoked member is cut off at once, even while connected. Membership was
   checked at the handshake only, so a connection opened before the revocation
   kept receiving rosters and its envelopes were still forwarded. Membership is

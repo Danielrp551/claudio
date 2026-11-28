@@ -17,7 +17,13 @@ import (
 // It is also what the daemon tests run against, because a test that needed a
 // relay would be testing the relay.
 type Loopback struct {
-	roster []RemoteSession
+	rosterMu sync.Mutex
+	roster   []RemoteSession
+
+	// Refuse, when set, is asked about every outgoing message first, and an error
+	// it returns is what Send returns. It is how a test stands for a relay that
+	// is away, or for a destination that will never be reachable.
+	Refuse func(Outbound) error
 
 	// Answer turns an outgoing message into the reply that comes back. A nil
 	// Answer means nothing comes back, which is the right shape for a test that
@@ -56,6 +62,11 @@ func (l *Loopback) Send(ctx context.Context, msg Outbound) error {
 	default:
 	}
 
+	if l.Refuse != nil {
+		if err := l.Refuse(msg); err != nil {
+			return err
+		}
+	}
 	if l.Answer == nil {
 		return nil
 	}
@@ -65,7 +76,7 @@ func (l *Loopback) Send(ctx context.Context, msg Outbound) error {
 	}
 
 	from := RemoteSession{ID: msg.To}
-	for _, s := range l.roster {
+	for _, s := range l.Roster() {
 		if s.ID == msg.To {
 			from = s
 			break
@@ -114,9 +125,18 @@ func (l *Loopback) Exposed() []ExposedSession {
 
 // Roster returns the remote sessions this transport pretends to reach.
 func (l *Loopback) Roster() []RemoteSession {
+	l.rosterMu.Lock()
+	defer l.rosterMu.Unlock()
 	out := make([]RemoteSession, len(l.roster))
 	copy(out, l.roster)
 	return out
+}
+
+// SetRoster replaces who is reachable, as a relay does when somebody leaves.
+func (l *Loopback) SetRoster(roster []RemoteSession) {
+	l.rosterMu.Lock()
+	defer l.rosterMu.Unlock()
+	l.roster = append([]RemoteSession(nil), roster...)
 }
 
 // Health is always connected. A loopback has no network to lose, and saying so

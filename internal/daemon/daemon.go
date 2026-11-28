@@ -46,23 +46,6 @@ const DefaultMaxGhosts = 8
 // change on the order of seconds. Boring is the right property here.
 const DefaultPollInterval = 2 * time.Second
 
-// A message that cannot be delivered yet waits, rather than being dropped.
-// The usual reasons are minutes long at most: the connector is still starting,
-// or the session it is for has not been opened yet. Past these bounds it is
-// given up on, loudly. The wait lives in memory, so a restart of this connector
-// loses what was waiting, which the log says when it happens.
-const (
-	deferFor   = 10 * time.Minute
-	deferLimit = 100
-)
-
-// deferredDelivery is one message waiting to be delivered.
-type deferredDelivery struct {
-	msg   Delivery
-	since time.Time
-	err   error
-}
-
 // Policy is the part of the configuration that belongs to this machine and is
 // never synchronised with the workspace.
 type Policy struct {
@@ -163,6 +146,19 @@ type Options struct {
 	// nobody has seen survives the connector restarting.
 	HeldPath string
 
+	// WaitingPath is where messages that could not be delivered yet are kept,
+	// in both directions, so a connector that falls over again while they wait
+	// does not lose them. Empty keeps them in memory only.
+	WaitingPath string
+
+	// WaitFor bounds how long a message waits before it is given up on and its
+	// sender told. Zero means DefaultWaitFor.
+	WaitFor time.Duration
+
+	// PeerGrace is how long a native peer outlives its session leaving the
+	// roster. Zero means DefaultPeerGrace, and a negative value releases at once.
+	PeerGrace time.Duration
+
 	// ControlAddressPath is where the connector publishes the path of its
 	// control endpoint, so the MCP server and the command line can find it.
 	ControlAddressPath string
@@ -197,10 +193,16 @@ type Daemon struct {
 	lastUsed  map[string]time.Time // remote session id to last traffic
 	degraded  string
 
-	// deferred holds messages that arrived before they could be delivered. It
-	// has its own lock because retrying calls deliver, which takes mu.
-	deferMu  sync.Mutex
-	deferred []deferredDelivery
+	// waiting holds messages that could not be delivered yet, in both
+	// directions. It has its own lock because retrying calls deliver and Send,
+	// which take mu.
+	waitMu   sync.Mutex
+	inbound  []waitingInbound
+	outbound []waitingOutbound
+
+	// vanished records when a remote session left the roster, so its peer can
+	// outlive a short absence. Guarded by mu.
+	vanished map[string]vanishedPeer
 
 	// sup is the running supervisor, so a control call can deliver a message
 	// that was waiting for approval. It is nil until Run starts one.
@@ -230,6 +232,12 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = DefaultPollInterval
+	}
+	if opts.WaitFor <= 0 {
+		opts.WaitFor = DefaultWaitFor
+	}
+	if opts.PeerGrace == 0 {
+		opts.PeerGrace = DefaultPeerGrace
 	}
 	if opts.Executable == "" {
 		exe, err := os.Executable()
@@ -280,6 +288,7 @@ func New(opts Options) (*Daemon, error) {
 		exposedTo: map[string]string{},
 		lastUsed:  map[string]time.Time{},
 		replyTo:   map[string]string{},
+		vanished:  map[string]vanishedPeer{},
 	}
 
 	if heldErr != nil {
@@ -306,6 +315,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.log.Warn("removed records left by a previous run that did not shut down cleanly",
 			"count", removed)
 	}
+
+	d.loadWaiting()
 
 	sup := newSupervisor(ctx, d.opts.Executable, d.opts.GhostArgs,
 		d.primarySessionsDir(), d.platform, d.index, d.log)
@@ -383,7 +394,7 @@ func (d *Daemon) poll(ctx context.Context, sup *supervisor) {
 			d.refreshLocal()
 			d.publishExposed()
 			d.reconcile(sup)
-			d.retryDeferred(ctx, sup)
+			d.retryWaiting(ctx, sup)
 			d.writeStatus(sup)
 			t.Reset(d.opts.PollInterval)
 		}
@@ -628,6 +639,7 @@ func (d *Daemon) wanted() map[string]string {
 	for _, s := range candidates {
 		want[PeerName(d.opts.Workspace, s, d.opts.Policy.IncludeWorkspaceInNames)] = s.ID
 	}
+	d.keepVanishedPeers(want)
 	return want
 }
 
@@ -660,8 +672,11 @@ func (d *Daemon) routeOutbound(ctx context.Context, sup *supervisor) {
 			MsgID:       in.Frame.MsgID,
 		}
 		if err := d.opts.Transport.Send(ctx, msg); err != nil {
-			d.log.Error("could not send a message",
-				"to", target, "msg_id", msg.MsgID, "error", err)
+			if errors.Is(err, ErrUndeliverable) {
+				d.notifySender(ctx, sup, in.Peer, msg, err.Error())
+			} else {
+				d.waitOutbound(ctx, sup, msg, in.Peer, err)
+			}
 			continue
 		}
 		d.log.Info("message handed to the transport",
@@ -769,7 +784,7 @@ func matchesMention(s RemoteSession, mention string) bool {
 func (d *Daemon) routeInbound(ctx context.Context, sup *supervisor) {
 	for msg := range d.opts.Transport.Deliveries() {
 		if err := d.deliver(ctx, sup, msg, false); err != nil {
-			d.deferDelivery(msg, err)
+			d.waitInbound(ctx, msg, err)
 			continue
 		}
 		d.noteTraffic(msg)
@@ -780,60 +795,6 @@ func (d *Daemon) noteTraffic(msg Delivery) {
 	d.mu.Lock()
 	d.lastUsed[msg.From.ID] = time.Now()
 	d.mu.Unlock()
-}
-
-// deferDelivery keeps a message that could not be delivered yet.
-//
-// Dropping it was the failure of the first test between two machines. A
-// message that waited at the relay while this connector was stopped arrived in
-// the same millisecond the connector came up, before it knew which local
-// session the address meant and before the peer carrying the reply address
-// existed. The sender had been told the message was accepted, and it vanished.
-func (d *Daemon) deferDelivery(msg Delivery, err error) {
-	d.deferMu.Lock()
-	defer d.deferMu.Unlock()
-
-	if len(d.deferred) >= deferLimit {
-		oldest := d.deferred[0]
-		d.deferred = d.deferred[1:]
-		d.log.Error("gave up on a message that was waiting to be delivered, too many are waiting",
-			"from", oldest.msg.From.ID, "to", oldest.msg.ToSession, "msg_id", oldest.msg.MsgID,
-			"error", oldest.err)
-	}
-	d.deferred = append(d.deferred, deferredDelivery{msg: msg, since: time.Now(), err: err})
-	d.log.Warn("an incoming message is waiting to be delivered",
-		"from", msg.From.ID, "to", msg.ToSession, "msg_id", msg.MsgID, "reason", err)
-}
-
-// retryDeferred tries every waiting message again, oldest first.
-func (d *Daemon) retryDeferred(ctx context.Context, sup *supervisor) {
-	d.deferMu.Lock()
-	pending := d.deferred
-	d.deferred = nil
-	d.deferMu.Unlock()
-
-	var keep []deferredDelivery
-	for _, p := range pending {
-		err := d.deliver(ctx, sup, p.msg, false)
-		switch {
-		case err == nil:
-			d.noteTraffic(p.msg)
-			d.log.Info("a message that was waiting has been delivered",
-				"to", p.msg.ToSession, "msg_id", p.msg.MsgID,
-				"waited", time.Since(p.since).Round(time.Millisecond))
-		case time.Since(p.since) > deferFor:
-			d.log.Error("gave up on a message that was waiting to be delivered",
-				"from", p.msg.From.ID, "to", p.msg.ToSession, "msg_id", p.msg.MsgID,
-				"waited", time.Since(p.since).Round(time.Second), "error", err)
-		default:
-			p.err = err
-			keep = append(keep, p)
-		}
-	}
-
-	d.deferMu.Lock()
-	d.deferred = append(keep, d.deferred...)
-	d.deferMu.Unlock()
 }
 
 // deliveryLevel decides how a message arrives, or that it waits.

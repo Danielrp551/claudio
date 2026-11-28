@@ -71,6 +71,10 @@ func runDaemon(ctx context.Context, env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	waitingPath, err := config.Path(config.FileWaiting)
+	if err != nil {
+		return err
+	}
 	heldPath, err := config.Path(config.FileHeld)
 	if err != nil {
 		return err
@@ -85,6 +89,7 @@ func runDaemon(ctx context.Context, env Env, args []string) error {
 		StatePath:          ghosts,
 		StatusPath:         status,
 		HeldPath:           heldPath,
+		WaitingPath:        waitingPath,
 		ConfigPath:         configPath,
 		ControlAddressPath: controlAddr,
 		Workspace:          cfg.Workspace,

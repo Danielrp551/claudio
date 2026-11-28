@@ -105,4 +105,7 @@ type Payload struct {
 	// Seq counts within the conversation between these two sessions, so a gap
 	// can be noticed on reconnect without trusting anybody's clock.
 	Seq int64 `json:"seq"`
+	// Kind is empty for an ordinary message. It is sealed like the rest, so the
+	// relay cannot tell a notice from a message.
+	Kind string `json:"kind,omitempty"`
 }

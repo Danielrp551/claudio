@@ -2,8 +2,20 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// KindUndeliverable marks a notice that a message was given up on. It travels
+// back to the sender like any other message, and is never itself the subject of
+// another notice, so two machines cannot bounce notices at each other.
+const KindUndeliverable = "undeliverable"
+
+// ErrUndeliverable means a transport will never be able to deliver a message:
+// the destination is unknown, or its owner is no longer a member. Waiting and
+// retrying cannot help, so the sender is told at once. Any other error from Send
+// is taken to be temporary.
+var ErrUndeliverable = errors.New("cannot be delivered")
 
 // RemoteSession is a Claude Code session on somebody else's machine, as the
 // transport reports it.
@@ -38,6 +50,14 @@ type Outbound struct {
 	// MsgID correlates this message with its delivery states, and appears in the
 	// logs of both machines.
 	MsgID string `json:"msgId"`
+
+	// Kind is empty for an ordinary message, and KindUndeliverable for a notice.
+	Kind string `json:"kind,omitempty"`
+
+	// ToSession names the session the message is for when To is an address
+	// that does not, such as a member address. A notice uses it to reach the
+	// session that sent the message it is about.
+	ToSession string `json:"toSession,omitempty"`
 }
 
 // MaxMessageBytes is the largest message this tool carries.
@@ -86,6 +106,10 @@ type Delivery struct {
 	// died in the connector with "could not work out who a message was for". A
 	// message that arrived is proof enough that its sender can be reached.
 	ReplyTo string `json:"replyTo,omitempty"`
+
+	// Kind is empty for an ordinary message, and KindUndeliverable for a notice
+	// that one this machine sent was given up on.
+	Kind string `json:"kind,omitempty"`
 }
 
 // ExposedSession is a local Claude Code session this machine shares.
