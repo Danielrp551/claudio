@@ -60,9 +60,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Go is pinned here as well, to the toolchain go.mod declares. A linter
+      # reads the export data of the standard library it runs against, and a
+      # newer Go than the linter was built for fails every package with
+      # "export data version 5 is greater than maximum supported version 4".
+      # That is how "stable" moving to 1.27 turned this job red with no change
+      # to the code.
       - uses: actions/setup-go@v7
         with:
-          go-version: stable
+          go-version-file: go.mod
       # The action major has to match the configuration format. .golangci.yml
       # declares version 2, which only golangci-lint v2 understands, and only
       # action v7 and later install it. The linter version is pinned rather than
