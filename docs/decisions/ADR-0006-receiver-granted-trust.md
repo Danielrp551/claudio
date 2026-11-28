@@ -35,8 +35,15 @@ Plus one gate that is not a level, `hold`, which withholds delivery until the us
 written where a level is written and resolves like the most restrictive value there is, so a hold
 anywhere holds. What makes it a gate rather than a level is what happens next: the message is kept,
 `claudio pending` lists what is waiting, and `claudio approve` or `claudio drop` decides. A message
-that is held is stored unframed and framed at delivery, with the level that applies then, because the
-point of holding is that the person had not decided yet.
+that is held is stored unframed and framed at delivery, because the point of holding is that the
+person had not decided yet.
+
+**An approved message arrives as `source`.** Approving answers whether the text may arrive, never
+whether it may be obeyed, and hold is where the most distrust is written. The first version framed an
+approved message with the default, `collaborator`, which ignored every other opinion: a workspace
+proposing `source`, or a person moved from `source` to `hold`, got less caution after a human had
+looked than before. Found in the first test between two physical machines, 27 November 2026. Since
+`source` is the lowest level, it already respects every other opinion there could be.
 
 What changes between levels is **the framing applied to the text as it enters the inbox**, which is
 the only thing that actually governs how the receiving model treats it. Session permissions apply

@@ -156,3 +156,72 @@ func TestHeldStoreKeepsTheNewestAndSaysWhatItDropped(t *testing.T) {
 		t.Errorf("dropped is %d, want %d", dropped, extra)
 	}
 }
+
+// TestAnApprovedMessageArrivesAsSource is the defect the first two machine test
+// found. Approving a held message lifted the gate and then framed it as the
+// default, collaborator, whatever anybody else had said. A workspace proposing
+// source, a session set to source, or a person moved from source to hold all
+// ended up with less caution after a human had looked than before.
+//
+// Hold is where the most distrust is written, so lifting it delivers the text,
+// and delivers it as data. Approval answers "may this arrive", never "may it be
+// obeyed".
+func TestAnApprovedMessageArrivesAsSource(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		settings TrustSettings
+		proposed string
+		approved bool
+		want     string
+	}{
+		{
+			name:     "a held person, once approved, arrives as data",
+			settings: TrustSettings{People: map[string]string{"luis": trust.Hold}},
+			proposed: trust.Collaborator,
+			approved: true,
+			want:     trust.Source,
+		},
+		{
+			name:     "a workspace proposing source is not overridden by the approval",
+			settings: TrustSettings{People: map[string]string{"luis": trust.Hold}},
+			proposed: trust.Source,
+			approved: true,
+			want:     trust.Source,
+		},
+		{
+			name: "a peer elsewhere does not survive a hold either",
+			settings: TrustSettings{
+				People:   map[string]string{"luis": trust.Hold},
+				Sessions: map[string]string{"main": trust.Peer},
+			},
+			proposed: trust.Peer,
+			approved: true,
+			want:     trust.Source,
+		},
+		{
+			name:     "before the approval it still waits",
+			settings: TrustSettings{People: map[string]string{"luis": trust.Hold}},
+			proposed: trust.Collaborator,
+			approved: false,
+			want:     trust.Hold,
+		},
+		{
+			name:     "with no hold, approval changes nothing",
+			settings: TrustSettings{People: map[string]string{"luis": trust.Collaborator}},
+			proposed: trust.Collaborator,
+			approved: true,
+			want:     trust.Collaborator,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := deliveryLevel(tc.settings, tc.proposed, "luis", "main", tc.approved)
+			if got != tc.want {
+				t.Errorf("deliveryLevel = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

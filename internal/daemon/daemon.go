@@ -756,6 +756,23 @@ func (d *Daemon) routeInbound(ctx context.Context, sup *supervisor) {
 	}
 }
 
+// deliveryLevel decides how a message arrives, or that it waits.
+//
+// A held message that has been approved arrives as source. Hold is where the
+// most distrust is written, and approving answers whether the text may arrive,
+// never whether it may be obeyed. Falling back to the default instead, as this
+// did, framed an approved message as collaborator whatever anybody else had
+// said, so a workspace proposing source or a person moved from source to hold
+// got less caution after a human had looked than before. Source is the lowest
+// level there is, so every other opinion is already respected by it.
+func deliveryLevel(settings TrustSettings, proposed, person, localSession string, approved bool) string {
+	level := settings.For(proposed, person, localSession)
+	if level == trust.Hold && approved {
+		level = trust.Source
+	}
+	return level
+}
+
 // deliver puts one message into a local session's inbox.
 //
 // approved says the person has already decided about this one, which is what an
@@ -806,12 +823,7 @@ func (d *Daemon) deliver(ctx context.Context, sup *supervisor, msg Delivery, app
 	settings := d.opts.Trust
 	d.mu.Unlock()
 
-	level := settings.For(msg.ProposedTrust, msg.From.Person, target.Name)
-	if level == trust.Hold && approved {
-		// Approved, so the gate is spent. The framing falls back to the default,
-		// because hold says nothing about how to read a message, only about when.
-		level = trust.Default
-	}
+	level := deliveryLevel(settings, msg.ProposedTrust, msg.From.Person, target.Name, approved)
 	if level == trust.Hold {
 		id, err := d.held.Add(msg)
 		if err != nil {

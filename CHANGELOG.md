@@ -48,6 +48,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A held message that is approved arrives framed as `source`. It used to arrive
+  as `collaborator` whatever anybody else had said, so approving gave a held
+  person less caution than a person who was never held.
 - Joining with an identity that already belongs to the workspace reports, keeps
   and logs the name stored with the membership, and says when the one passed
   with `--as` was not applied. The owner's own machine always takes this path,
