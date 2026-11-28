@@ -239,3 +239,47 @@ type unverifiedPlatform struct{ fakePlatform }
 func (unverifiedPlatform) Verified() bool                { return false }
 func (unverifiedPlatform) ProcStart(int) (string, error) { return "", ErrUnverifiedPlatform }
 func (unverifiedPlatform) PidDomain() (string, error)    { return "", ErrUnverifiedPlatform }
+
+// TestRegistryListSkipsAReusedProcessID is the phantom session the PC found.
+// A Claude Code session closed days earlier left sessions/6104.json behind, and
+// Windows later gave the process id 6104 to copilotapp.exe. The id was alive,
+// so the record was listed as a local session, idle, and status and doctor
+// showed it for as long as Copilot ran. The record carries the start time of
+// the process that wrote it, which is there to catch exactly this.
+func TestRegistryListSkipsAReusedProcessID(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	platform := fakePlatform{alive: map[int]bool{100: true, 6104: true, 700: true}}
+
+	writeTestRecord(t, dir, Record{
+		PID: 100, Name: "same-process", PeerProtocol: 1, ProcStart: "12345", MessagingSocketPath: "/tmp/a",
+	})
+	writeTestRecord(t, dir, Record{
+		PID: 6104, Name: "claude-code-e3", PeerProtocol: 1, ProcStart: "99999", MessagingSocketPath: "/tmp/b",
+	})
+	// An older writer that left no start time has nothing to check against,
+	// and is listed as before.
+	writeTestRecord(t, dir, Record{
+		PID: 700, Name: "no-start-time", PeerProtocol: 1, MessagingSocketPath: "/tmp/c",
+	})
+
+	reg, err := NewRegistry(platform, dir)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	got, err := reg.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	names := map[string]bool{}
+	for _, r := range got {
+		names[r.Name] = true
+	}
+	if names["claude-code-e3"] {
+		t.Error("a record whose process id now belongs to another process was listed")
+	}
+	if !names["same-process"] || !names["no-start-time"] {
+		t.Errorf("records that should be listed are missing: %v", names)
+	}
+}

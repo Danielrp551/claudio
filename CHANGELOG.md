@@ -48,6 +48,10 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A record whose process id now belongs to another process is not listed as a
+  local session. A session closed days earlier stayed in status and doctor for
+  as long as another program held its id. The start time in the record is now
+  compared, as Claude Code's own sender check does.
 - Nothing a session was told was accepted is dropped in silence. It is
   delivered, or it waits and is retried, or it is given up on and its sender is
   told. A native peer outlives its session leaving the roster by five minutes,

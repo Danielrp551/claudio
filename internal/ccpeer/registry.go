@@ -123,7 +123,7 @@ func (r *Registry) List() ([]Record, error) {
 				// writing. Skipping it is correct, and the next poll picks it up.
 				continue
 			}
-			if !rec.Supported() || !r.platform.ProcessAlive(rec.PID) {
+			if !rec.Supported() || !r.platform.ProcessAlive(rec.PID) || !r.sameProcess(rec) {
 				continue
 			}
 			out = append(out, rec)
@@ -134,6 +134,27 @@ func (r *Registry) List() ([]Record, error) {
 		return nil, errors.Join(problems...)
 	}
 	return out, nil
+}
+
+// sameProcess reports whether the process now holding a record's id is the one
+// that wrote it.
+//
+// A live id proves nothing on its own. Windows hands ids out again, and a
+// session that died abruptly leaves its record behind, so the record of a
+// session closed days ago was listed for as long as another program happened
+// to hold its id. The start time in the record is what tells them apart, and it
+// is the same value Claude Code writes and its own sender check compares, which
+// is why the peers this tool publishes are accepted. A record with no start
+// time has nothing to compare and is kept, as before.
+func (r *Registry) sameProcess(rec Record) bool {
+	if rec.ProcStart == "" {
+		return true
+	}
+	start, err := r.platform.ProcStart(rec.PID)
+	if err != nil {
+		return false
+	}
+	return start == rec.ProcStart
 }
 
 // Get returns the live record of one process id.
