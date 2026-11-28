@@ -48,6 +48,13 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A message that cannot be delivered yet waits and is retried, instead of being
+  dropped. A message sent while the receiving connector was stopped was handed
+  over by the relay the moment the connector came up, before it knew which
+  local session the address meant, and it was lost while the sender had been
+  told it was accepted. It also waits for a shared session that is not open
+  yet. The wait is bounded, ten minutes and a hundred messages, and giving up
+  is logged as an error.
 - A connector that died without cleaning up is reported as not running.
   `status` used to print its last snapshot as current, with a dead process
   listed as ready, and `pending`, `approve` and `drop` failed with a low level
