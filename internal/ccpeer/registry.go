@@ -292,14 +292,19 @@ func (r *Registry) Publish(name, inboxPath string) (Publication, error) {
 		StatusUpdatedAt:     now,
 	}
 
-	recordPath := filepath.Join(dir, strconv.Itoa(pid)+".json")
-	if err := writeRecord(recordPath, rec); err != nil {
+	// The key first, then the record. A sender finds a session by its record
+	// and then looks for its key, so a record must never be there without one.
+	// The order used to be the other way round, and the gap between the two
+	// was too short to matter; flushing each file to disk made it long enough
+	// for a sender to arrive in it and be told the session has no key.
+	keyPath, token, err := writeKey(dir, pid, start, domain)
+	if err != nil {
 		return Publication{}, err
 	}
 
-	keyPath, token, err := writeKey(dir, pid, start, domain)
-	if err != nil {
-		_ = os.Remove(recordPath)
+	recordPath := filepath.Join(dir, strconv.Itoa(pid)+".json")
+	if err := writeRecord(recordPath, rec); err != nil {
+		_ = os.Remove(keyPath)
 		return Publication{}, err
 	}
 

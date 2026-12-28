@@ -283,3 +283,55 @@ func TestRegistryListSkipsAReusedProcessID(t *testing.T) {
 		t.Errorf("records that should be listed are missing: %v", names)
 	}
 }
+
+// A sender finds a session by its record and then reads its key, so a record
+// must never be there without its key. The key used to be written second, and
+// the gap was too short to matter until each file was flushed to disk; then
+// the Windows runner arrived in it and was told the session had no key.
+//
+// Each round publishes once into a folder of its own, with nothing removed
+// while the watcher looks, so a record seen without its key is the real thing.
+func TestARecordIsNeverThereWithoutItsKey(t *testing.T) {
+	t.Parallel()
+	platform := fakePlatform{alive: map[int]bool{os.Getpid(): true}}
+
+	var looked int
+	for range 30 {
+		dir := t.TempDir()
+		reg, err := NewRegistry(platform, dir)
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		record := filepath.Join(dir, strconv.Itoa(os.Getpid())+".json")
+
+		stop := make(chan struct{})
+		result := make(chan error, 1)
+		go func() {
+			for {
+				if _, err := os.Stat(record); err == nil {
+					_, err := reg.Token(os.Getpid())
+					result <- err
+					return
+				}
+				select {
+				case <-stop:
+					result <- nil
+					return
+				default:
+				}
+			}
+		}()
+
+		if _, err := reg.Publish("watched", "/tmp/inbox.sock"); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		close(stop)
+		if err := <-result; errors.Is(err, ErrNoKey) {
+			t.Fatal("a record was there without its key")
+		}
+		looked++
+	}
+	if looked == 0 {
+		t.Skip("no round ran")
+	}
+}
