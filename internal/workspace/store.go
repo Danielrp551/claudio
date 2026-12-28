@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Danielrp551/claudio/internal/durable"
 	"github.com/Danielrp551/claudio/internal/identity"
 	"github.com/Danielrp551/claudio/internal/safetext"
 )
@@ -47,6 +48,12 @@ type Store struct {
 	loadedAt   time.Time
 	loadedSize int64
 
+	// missing says the last reread found no file, while memory may still hold
+	// a whole store. A report that changes nothing then writes anyway, so the
+	// file comes back rather than staying away until the next change, during
+	// which a command line writing a near empty store would have it adopted.
+	missing bool
+
 	mu          sync.RWMutex
 	Workspaces  map[string]*Workspace  `json:"workspaces"`
 	Members     map[string]*Member     `json:"members"`
@@ -74,7 +81,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("workspace: reading %s: %w", path, err)
 	}
 	if err := json.Unmarshal(raw, s); err != nil {
-		return nil, fmt.Errorf("workspace: parsing %s: %w", path, err)
+		return nil, damagedStore(path, raw, err)
 	}
 	s.stampLocked()
 	return s, nil
@@ -139,7 +146,8 @@ func (s *Store) reloadLocked() error {
 	s.stampLocked()
 
 	raw, err := readStoreFile(s.path)
-	if errors.Is(err, os.ErrNotExist) {
+	s.missing = errors.Is(err, os.ErrNotExist)
+	if s.missing {
 		return nil
 	}
 	if err != nil {
@@ -156,7 +164,7 @@ func (s *Store) reloadLocked() error {
 		Sessions:    map[string]*Session{},
 	}
 	if err := json.Unmarshal(raw, fresh); err != nil {
-		return fmt.Errorf("workspace: parsing %s: %w", s.path, err)
+		return damagedStore(s.path, raw, err)
 	}
 
 	s.Workspaces = fresh.Workspaces
@@ -167,13 +175,20 @@ func (s *Store) reloadLocked() error {
 	return nil
 }
 
-// persistLocked writes through a temporary file and renames, so a reader never
-// sees half a store.
+// persistLocked writes the store, so a reader sees the whole previous store or
+// the whole new one, and a power cut leaves one of the two as well.
+//
+// The writing itself is internal/durable's: a fresh temporary file each time,
+// flushed to disk before it is renamed over the store, with a rename that
+// reaches the disk too. A fresh name rather than a fixed one is what keeps the
+// damage small if the file lock ever fails to keep two writers apart: with one
+// shared name, two writers interleave inside the same temporary file and the
+// rename installs a store that is half of each.
 func (s *Store) persistLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	if err := durable.MkdirAll(filepath.Dir(s.path), 0o700); !durable.Written(err) {
 		return fmt.Errorf("workspace: creating the state directory: %w", err)
 	}
 
@@ -181,59 +196,25 @@ func (s *Store) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("workspace: encoding the store: %w", err)
 	}
-	// A fresh temporary name each time rather than a fixed one. The file lock
-	// already keeps two writers apart, and this is what keeps the damage small
-	// if it ever does not: with one shared name, two writers interleave inside
-	// the same temporary file and the rename installs a store that is half of
-	// each, which is a corrupt workspace rather than a lost change.
-	f, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("workspace: creating a temporary store: %w", err)
-	}
-	tmp := f.Name()
-
-	if _, err := f.Write(blob); err != nil {
-		_ = f.Close()
-		os.Remove(tmp)
+	// A folder that could not be flushed after the rename still leaves the
+	// store written, and the change is what the caller asked for. Reporting it
+	// as a failure would tell a person who just joined that they did not.
+	if err := durable.WriteFile(s.path, blob, 0o600); !durable.Written(err) {
 		return fmt.Errorf("workspace: writing the store: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("workspace: closing the temporary store: %w", err)
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("workspace: tightening the temporary store: %w", err)
-	}
-	if err := installStore(tmp, s.path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("workspace: installing the store: %w", err)
 	}
 	s.stampLocked()
 	return nil
 }
 
-// installStore renames the finished file over the old one.
-//
-// Windows refuses to replace a file while somebody else has it open, and a
-// reader halfway through opening it is enough. Treating that as final would
-// mean losing a write for a reason that has nothing to do with what was being
-// written, which is what CI caught with eight writers going at one workspace at
-// once.
-func installStore(from, to string) error {
-	return retryTransient(func() error { return os.Rename(from, to) })
-}
-
-// readStoreFile reads the store, waiting out the same refusal from the other
-// side. A reader that opens the file while another process is replacing it gets
-// a sharing violation on Windows. The rename half was retried and this half was
+// readStoreFile reads the store, waiting out a refusal from the other side. A
+// reader that opens the file while another process is replacing it gets a
+// sharing violation on Windows. The rename half was retried and this half was
 // not, so a reader arriving at the wrong millisecond gave up, and when it was
 // the reread inside a write, the write was lost with it. CI caught it as seven
-// invitations surviving out of eight, the same symptom as the rename, through
-// the other door.
+// invitations surviving out of eight.
 func readStoreFile(path string) ([]byte, error) {
 	var raw []byte
-	err := retryTransient(func() error {
+	err := durable.Retry(func() error {
 		var err error
 		raw, err = os.ReadFile(path)
 		return err
@@ -241,19 +222,14 @@ func readStoreFile(path string) ([]byte, error) {
 	return raw, err
 }
 
-// retryTransient runs op until it succeeds, fails for a reason a retry will not
-// change, or has been refused for about a second and a quarter. Outside Windows
-// no refusal is transient, so op runs exactly once.
-func retryTransient(op func() error) error {
-	var err error
-	for attempt := range 25 {
-		if err = op(); err == nil || !transientFileError(err) {
-			return err
-		}
-		// Short and growing. The holder is closing a file, not doing work.
-		time.Sleep(time.Duration(attempt+1) * 4 * time.Millisecond)
-	}
-	return err
+// damagedStore says what is wrong with a store that did not parse and what a
+// person can do about it. The relay refuses to start on it, which is right: a
+// relay that started empty would answer every member with "not known here".
+func damagedStore(path string, raw []byte, err error) error {
+	return fmt.Errorf("workspace: the store at %s cannot be read: %s. "+
+		"Nothing was changed. Restore it from a backup if there is one; otherwise move it aside, "+
+		"create the workspace again and send everybody a new invitation: %w",
+		path, durable.Damage(raw), err)
 }
 
 // stampLocked records what the file looks like now, so the next reader can tell
@@ -569,6 +545,14 @@ func (s *Store) SetTrust(memberID, trust string) error {
 
 // ReplaceSessions sets the exposed sessions of one machine, which is how a
 // connector reports what its user chose to share.
+//
+// Every connector reports on every poll, every two seconds, whether or not
+// anything changed. Writing the store each time made the relay rewrite it
+// around forty thousand times a day for a time stamp nobody reads, and that is
+// why every power cut found the store freshly written. So the store is written
+// only when the machine or its sessions differ from what is stored. The report
+// still matters when nothing changed: the relay answers it with the roster,
+// which is how the connected learn what another process wrote.
 func (s *Store) ReplaceSessions(memberID string, machine Machine, sessions []Session) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -585,10 +569,34 @@ func (s *Store) ReplaceSessions(memberID string, machine Machine, sessions []Ses
 	}
 
 	machine.MemberID = memberID
-	machine.LastSeen = time.Now().UTC()
 	if machine.ID == "" {
 		machine.ID = newID()
 	}
+	// Built the way the store keeps them, so the comparison below compares like
+	// with like. When two sessions arrive with one identifier, the last one
+	// wins, as it always has.
+	incoming := make(map[string]Session, len(sessions))
+	for i := range sessions {
+		sess := sessions[i]
+		sess.MachineID = machine.ID
+		sess.MemberID = memberID
+		if sess.ID == "" {
+			sess.ID = newID()
+		}
+		incoming[sess.ID] = sess
+	}
+
+	// Compared after beginWrite, which took the file lock and read the file
+	// again, so this is against what is on disk rather than what this process
+	// last saw. Nothing is touched when nothing changed, not even the time in
+	// memory: the next reread would undo it, and memory would differ from a
+	// file whose stamp says they are the same.
+	if !s.missing && s.sameSessionsLocked(machine, incoming) {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	machine.LastSeen = now
 	s.Machines[machine.ID] = &machine
 
 	for id, sess := range s.Sessions {
@@ -596,17 +604,54 @@ func (s *Store) ReplaceSessions(memberID string, machine Machine, sessions []Ses
 			delete(s.Sessions, id)
 		}
 	}
-	for i := range sessions {
-		sess := sessions[i]
-		sess.MachineID = machine.ID
-		sess.MemberID = memberID
-		sess.LastSeen = machine.LastSeen
-		if sess.ID == "" {
-			sess.ID = newID()
-		}
-		s.Sessions[sess.ID] = &sess
+	for id, sess := range incoming {
+		sess.LastSeen = now
+		s.Sessions[id] = &sess
 	}
 	return s.persistLocked()
+}
+
+// sameSessionsLocked reports whether the store already holds exactly this
+// machine and these sessions, with every field equal except LastSeen.
+//
+// A machine or a session given a new identifier above is never in the store,
+// so it always counts as a change. So does a session the store has under
+// another machine, which the write would move.
+func (s *Store) sameSessionsLocked(machine Machine, incoming map[string]Session) bool {
+	stored, ok := s.Machines[machine.ID]
+	if !ok || !sameMachine(*stored, machine) {
+		return false
+	}
+
+	held := 0
+	for _, sess := range s.Sessions {
+		if sess.MachineID == machine.ID {
+			held++
+		}
+	}
+	if held != len(incoming) {
+		return false
+	}
+	for id, sess := range incoming {
+		have, ok := s.Sessions[id]
+		if !ok || !sameSession(*have, sess) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameMachine and sameSession compare with LastSeen left out. Both types are
+// plain values, so == compares every other field, and a field added later is
+// compared without anybody remembering to.
+func sameMachine(a, b Machine) bool {
+	a.LastSeen, b.LastSeen = time.Time{}, time.Time{}
+	return a == b
+}
+
+func sameSession(a, b Session) bool {
+	a.LastSeen, b.LastSeen = time.Time{}, time.Time{}
+	return a == b
 }
 
 // DropMachine removes a machine and its sessions, which is what a connector

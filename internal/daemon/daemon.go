@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -193,12 +194,21 @@ type Daemon struct {
 	lastUsed  map[string]time.Time // remote session id to last traffic
 	degraded  string
 
+	// setAside describes, one line each, the damaged files this run found at
+	// start and moved out of the way, for status and pending to say.
+	setAside []string
+
 	// waiting holds messages that could not be delivered yet, in both
 	// directions. It has its own lock because retrying calls deliver and Send,
 	// which take mu.
 	waitMu   sync.Mutex
 	inbound  []waitingInbound
 	outbound []waitingOutbound
+	// waitingUntouchable is set when the file of waiting messages could be
+	// neither read nor moved aside. This run then keeps its queue in memory
+	// only, because writing the file would replace messages it never read.
+	// Guarded by waitMu.
+	waitingUntouchable bool
 
 	// vanished records when a remote session left the roster, so its peer can
 	// outlive a short absence. Guarded by mu.
@@ -271,9 +281,15 @@ func New(opts Options) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	held, heldErr := newHeldStore(opts.HeldPath)
-	if held == nil {
-		return nil, heldErr
+	held, err := newHeldStore(opts.HeldPath)
+	if err != nil {
+		if index.setAside != "" {
+			// Said here or nowhere: the next start finds no index and has
+			// nothing to report.
+			return nil, fmt.Errorf("%w; before that, the damaged list of records to clean up at %s "+
+				"was set aside as %s", err, opts.StatePath, index.setAside)
+		}
+		return nil, err
 	}
 
 	d := &Daemon{
@@ -291,8 +307,12 @@ func New(opts Options) (*Daemon, error) {
 		vanished:  map[string]vanishedPeer{},
 	}
 
-	if heldErr != nil {
-		d.log.Warn("could not read the messages held for approval", "error", heldErr)
+	if held.setAside != "" {
+		d.noteSetAside("the messages held for approval", opts.HeldPath, held.setAside, held.damage)
+	}
+	if index.setAside != "" {
+		d.noteSetAside("the list of records to clean up after a run that did not stop cleanly",
+			opts.StatePath, index.setAside, index.damage)
 	}
 
 	if !opts.Platform.Verified() {
@@ -368,6 +388,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	wg.Wait()
 
+	d.keepQueueOfThisRun()
 	d.log.Info("connector stopped")
 	return nil
 }
@@ -535,13 +556,36 @@ func (d *Daemon) writeStatus(sup *supervisor) {
 	if err != nil {
 		return
 	}
+	// The one file not flushed to disk, on purpose. It is a snapshot rewritten
+	// on every poll, the first poll after a start rewrites it, and flushing it
+	// would cost a flush every two seconds for nothing a power cut can take.
+	// Being left as it was also makes it the control in the comparison that
+	// shows the flushing works: after a cut, this file may come back zeroed and
+	// the flushed ones must not.
 	tmp := d.opts.StatusPath + ".tmp"
-	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
+	if err := os.WriteFile(tmp, blob, 0o600); err != nil { //nolint:forbidigo // a snapshot, see above
 		return
 	}
-	if err := os.Rename(tmp, d.opts.StatusPath); err != nil {
+	if err := os.Rename(tmp, d.opts.StatusPath); err != nil { //nolint:forbidigo // a snapshot, see above
 		os.Remove(tmp)
 	}
+}
+
+// noteSetAside records a damaged file this run moved out of the way at start,
+// so the log, status and pending all say it, instead of the connector quietly
+// starting without what the file held.
+func (d *Daemon) noteSetAside(what, path, aside, damage string) {
+	d.log.Error("a file this connector keeps was damaged and was set aside; it starts without what it held",
+		"what", what, "path", path, "setAside", aside, "damage", damage)
+	d.noteFile(fmt.Sprintf("%s: %s, moved to %s", what, damage, aside))
+}
+
+// noteFile adds one line to what status and pending say about the files this
+// run found at start.
+func (d *Daemon) noteFile(line string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.setAside = append(d.setAside, line)
 }
 
 // reconcile makes the running peers match what the policy says they should be.
@@ -1028,6 +1072,7 @@ type Status struct {
 	Platform    string            `json:"platform"`
 	Verified    bool              `json:"verified"`
 	Degraded    string            `json:"degraded,omitempty"`
+	SetAside    []string          `json:"setAside,omitempty"`
 	Transport   TransportHealth   `json:"transport"`
 	SessionDirs []string          `json:"sessionDirs"`
 	Policy      Policy            `json:"policy"`
@@ -1055,6 +1100,7 @@ func (d *Daemon) Snapshot() Status {
 		})
 	}
 	degraded := d.degraded
+	setAside := slices.Clone(d.setAside)
 	d.mu.Unlock()
 
 	return Status{
@@ -1063,6 +1109,7 @@ func (d *Daemon) Snapshot() Status {
 		Platform:    d.platform.GOOS(),
 		Verified:    d.platform.Verified(),
 		Degraded:    degraded,
+		SetAside:    setAside,
 		SessionDirs: d.registry.Dirs(),
 		Policy:      d.opts.Policy,
 		Local:       local,

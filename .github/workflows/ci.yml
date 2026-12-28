@@ -56,8 +56,17 @@ jobs:
         run: go test -count=1 ./...
 
   lint:
-    name: lint
+    name: lint (${{ matrix.goos }})
     runs-on: ubuntu-latest
+    # Linted once per platform, because a file built only for one platform is
+    # linted only when linting for it. The rule that every kept file is written
+    # through internal/durable has to hold in the Windows files too.
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, windows, darwin]
+    env:
+      GOOS: ${{ matrix.goos }}
     steps:
       - uses: actions/checkout@v7
       # Go is pinned here as well, to the toolchain go.mod declares. A linter

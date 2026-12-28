@@ -38,9 +38,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // hkdfInfo binds a derived key to this protocol and version, so a key derived
@@ -312,10 +315,21 @@ type stored struct {
 	Agreement []byte `json:"agreement"`
 }
 
-// Save writes the identity to a file only this user can read.
+// errTaken is what Save returns when the identity file is already there, and
+// only then. A folder that cannot be created is a different failure, and must
+// not be mistaken for another command having won the race.
+var errTaken = errors.New("identity: the file is already there")
+
+// Save writes the identity to a file only this user can read. It never
+// replaces one that is there: an identity is created once, and replacing it
+// would cut this machine off from every workspace it belongs to. It returns an
+// error matching fs.ErrExist when the file is already there.
 func (i *Identity) Save(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("identity: creating the key directory: %w", err)
+	// %v rather than %w: an error from creating the folder can match
+	// fs.ErrExist too, a link to a folder that is not there for one, and that
+	// must not read as "somebody else created the identity".
+	if err := durable.MkdirAll(filepath.Dir(path), 0o700); !durable.Written(err) {
+		return fmt.Errorf("identity: creating the key directory: %v", err) //nolint:errorlint // see above
 	}
 	blob, err := json.Marshal(stored{
 		Signing:   i.signing,
@@ -324,7 +338,11 @@ func (i *Identity) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("identity: encoding the identity: %w", err)
 	}
-	if err := os.WriteFile(path, blob, 0o600); err != nil {
+	err = durable.CreateFile(path, blob, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("%w: %s: %w", errTaken, path, fs.ErrExist)
+	}
+	if !durable.Written(err) {
 		return fmt.Errorf("identity: writing %s: %w", path, err)
 	}
 	return nil
@@ -332,13 +350,30 @@ func (i *Identity) Save(path string) error {
 
 // LoadOrCreate reads the identity at path, creating one if there is none.
 func LoadOrCreate(path string) (*Identity, error) {
-	raw, err := os.ReadFile(path)
+	return loadOrCreate(path, true)
+}
+
+func loadOrCreate(path string, mayCreate bool) (*Identity, error) {
+	raw, err := durableRead(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if !mayCreate {
+			// It was there a moment ago, by Save's account, and reading finds
+			// nothing. A link that points nowhere does exactly that, and trying
+			// again would go round for ever.
+			return nil, fmt.Errorf("identity: %s is there but cannot be read as a file; "+
+				"if it is a link, it points at nothing. Nothing was changed", path)
+		}
 		id, err := Generate()
 		if err != nil {
 			return nil, err
 		}
-		if err := id.Save(path); err != nil {
+		err = id.Save(path)
+		if errors.Is(err, errTaken) {
+			// Another command created it a moment ago. That one is this
+			// machine's identity now, so it is the one to use, read once.
+			return loadOrCreate(path, false)
+		}
+		if err != nil {
 			return nil, err
 		}
 		return id, nil
@@ -349,7 +384,11 @@ func LoadOrCreate(path string) (*Identity, error) {
 
 	var s stored
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return nil, fmt.Errorf("identity: parsing %s: %w", path, err)
+		return nil, fmt.Errorf("identity: this machine's identity at %s cannot be read: %s. "+
+			"Nothing was changed, and no new identity was made in its place. Without it this machine "+
+			"is a stranger to its workspaces: move the file aside and join again with a new invitation. "+
+			"If it was the identity of a workspace's owner, that membership stays with the lost key: %w",
+			path, durable.Damage(raw), err)
 	}
 	if len(s.Signing) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("identity: %s holds a signing key of the wrong size", path)
@@ -359,4 +398,16 @@ func LoadOrCreate(path string) (*Identity, error) {
 		return nil, fmt.Errorf("identity: %s holds an unusable agreement key: %w", path, err)
 	}
 	return &Identity{signing: ed25519.PrivateKey(s.Signing), agreement: agreement}, nil
+}
+
+// durableRead reads a file, waiting out the moment Windows refuses one that
+// another process is replacing.
+func durableRead(path string) ([]byte, error) {
+	var raw []byte
+	err := durable.Retry(func() error {
+		var err error
+		raw, err = os.ReadFile(path)
+		return err
+	})
+	return raw, err
 }

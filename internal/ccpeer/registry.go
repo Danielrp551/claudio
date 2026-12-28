@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // recordName is the shape Claude Code accepts for a session record. The number
@@ -252,7 +254,7 @@ func (r *Registry) Publish(name, inboxPath string) (Publication, error) {
 		return Publication{}, fmt.Errorf("ccpeer: no session directory to publish into")
 	}
 	dir := r.dirs[0]
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := durable.MkdirAll(dir, 0o700); !durable.Written(err) {
 		return Publication{}, fmt.Errorf("ccpeer: creating %s: %w", dir, err)
 	}
 
@@ -355,36 +357,24 @@ func readRecord(path string) (Record, error) {
 	return rec, nil
 }
 
-// writeRecord writes through a temporary file in the same directory and renames
-// it, so a reader never observes half a record.
+// writeRecord writes a record so a reader never observes half of one, and so a
+// power cut does not leave a file of the right size full of zeros where it was.
+//
+// A ghost rewrites its record every few seconds as a heartbeat, which makes
+// these the files this tool writes most often, and the ones a power cut was
+// most likely to catch: three were found zeroed after cuts. internal/durable
+// flushes each one to disk. The temporary file it uses starts with a dot and
+// does not end in .json, so Claude Code, which reads *.json here, never takes
+// it for a session.
 func writeRecord(path string, rec Record) error {
 	blob, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("ccpeer: encoding a record: %w", err)
 	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".claudio-record-*")
-	if err != nil {
-		return fmt.Errorf("ccpeer: creating a temporary record: %w", err)
-	}
-	name := tmp.Name()
-
-	if _, err := tmp.Write(blob); err != nil {
-		_ = tmp.Close()
-		os.Remove(name)
-		return fmt.Errorf("ccpeer: writing a temporary record: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("ccpeer: closing a temporary record: %w", err)
-	}
-	if err := os.Chmod(name, 0o600); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("ccpeer: tightening a temporary record: %w", err)
-	}
-	if err := os.Rename(name, path); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("ccpeer: installing %s: %w", path, err)
+	// A record in place whose folder could not be flushed is still the record
+	// Claude Code reads. Failing the heartbeat over it would only log noise.
+	if err := durable.WriteFile(path, blob, 0o600); !durable.Written(err) {
+		return fmt.Errorf("ccpeer: writing %s: %w", path, err)
 	}
 	return nil
 }
@@ -413,7 +403,7 @@ func writeKey(dir string, pid int, procStart, pidDomain string) (path, token str
 	}
 
 	out := filepath.Join(dir, fmt.Sprintf("%d.%s.key", pid, hex.EncodeToString(sum[:])))
-	if err := os.WriteFile(out, body, 0o600); err != nil {
+	if err := durable.WriteFile(out, body, 0o600); !durable.Written(err) {
 		return "", "", fmt.Errorf("ccpeer: writing %s: %w", out, err)
 	}
 	return out, tok, nil

@@ -61,7 +61,9 @@ func TestAnInvitationSurvivesTheOtherProcess(t *testing.T) {
 	}
 
 	// The relay persists again, for its own reasons. This is what used to
-	// destroy the invitation.
+	// destroy the invitation. m1 is a machine the store has not seen, which is
+	// what makes this a write: ReplaceSessions no longer writes a report that
+	// changes nothing, so a repeated call here would test nothing.
 	if err := relay.ReplaceSessions(ownerMember.ID, Machine{ID: "m1"}, nil); err != nil {
 		t.Fatalf("ReplaceSessions: %v", err)
 	}

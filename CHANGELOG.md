@@ -48,6 +48,34 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- The files this tool keeps are flushed to disk, so a power cut should leave
+  either their old content or their new one. After abrupt power cuts, a
+  relay's store and a connector's files came back the right size and full of
+  zeros, six times on one laptop: the rename that replaced them had reached the
+  disk and their content had not. Every file is now flushed before it is
+  renamed into place, and the rename itself is made to reach the disk, through
+  one helper, and a lint rule, run for every platform, keeps the code from
+  writing a kept file any other way. The status snapshot is the exception, on
+  purpose: it is rewritten every two seconds.
+- The relay no longer rewrites its store every two seconds. Every connector
+  reports its sessions on every poll, and each report rewrote the whole store
+  for a time stamp nothing reads, which is why every power cut found it freshly
+  written. The store is now written only when a machine or its sessions change,
+  so the lastSeen it keeps is the time of the last change. The report is still
+  answered with the roster, as before.
+- A damaged file found at start is explained, or set aside, and never written
+  over. A damaged store, identity or configuration stops the command with what
+  is wrong and what to do, and changes nothing. A damaged file of held or
+  waiting messages, or of records to clean up, used to be replaced by the next
+  write; it is moved aside with the time in its name, and `claudio status` and
+  `claudio pending` say so. When one cannot be moved, because another program
+  holds it, the connector does not write over it: it does not start, or, for the
+  waiting messages, keeps them in memory for that run and saves them on the way
+  out in a file of their own.
+- An identity, once created, is no longer replaced. Two commands starting at
+  the same moment on a new machine could each keep an identity of their own, and
+  the relay knew only one of them. On a file system without hard links a small
+  window remains, and the code says so.
 - A record whose process id now belongs to another process is not listed as a
   local session. A session closed days earlier stayed in status and doctor for
   as long as another program held its id. The start time in the record is now

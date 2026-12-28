@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // lockName is the file the advisory lock is taken on.
@@ -37,11 +39,12 @@ func acquire(path string) (*lock, error) {
 	}
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := durable.MkdirAll(dir, 0o700); !durable.Written(err) {
 		return nil, fmt.Errorf("workspace: creating the state directory: %w", err)
 	}
 
-	f, err := os.OpenFile(filepath.Join(dir, filepath.Base(path)+lockName),
+	// Opened to hold a lock on, never written, so it has nothing to flush.
+	f, err := os.OpenFile(filepath.Join(dir, filepath.Base(path)+lockName), //nolint:forbidigo // see above
 		os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("workspace: opening the lock file: %w", err)

@@ -9,10 +9,13 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // The control protocol between the connector and the other things this binary
@@ -62,6 +65,11 @@ type ControlResponse struct {
 	// discarded because the gate filled up.
 	Held    []Held `json:"held,omitempty"`
 	Dropped int    `json:"dropped,omitempty"`
+
+	// SetAside lists the damaged files this run of the connector found at
+	// start and moved out of the way, so pending can say that messages held
+	// before may be missing.
+	SetAside []string `json:"setAside,omitempty"`
 }
 
 // AddressFile is where the connector writes the path of its control endpoint, so
@@ -114,7 +122,7 @@ func (d *Daemon) serveControlOnce(ctx context.Context, addressPath string) (bool
 		return false, err
 	}
 
-	if err := os.WriteFile(addressPath, []byte(path), 0o600); err != nil {
+	if err := durable.WriteFile(addressPath, []byte(path), 0o600); !durable.Written(err) {
 		_ = ln.Close()
 		return false, fmt.Errorf("daemon: publishing the control address: %w", err)
 	}
@@ -262,7 +270,10 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 
 	case ControlPending:
 		items, dropped := d.held.List()
-		return ControlResponse{OK: true, Held: items, Dropped: dropped}
+		d.mu.Lock()
+		setAside := slices.Clone(d.setAside)
+		d.mu.Unlock()
+		return ControlResponse{OK: true, Held: items, Dropped: dropped, SetAside: setAside}
 
 	case ControlApprove:
 		if req.ID == "" {

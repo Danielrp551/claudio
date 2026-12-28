@@ -8,6 +8,7 @@ linters:
     - bodyclose
     - copyloopvar
     - errorlint
+    - forbidigo
     - gocritic
     - gosec
     - misspell
@@ -38,6 +39,18 @@ linters:
 
     errorlint:
       errorf: true
+
+    forbidigo:
+      # Every file this tool keeps is written through internal/durable, which
+      # flushes it to disk before and after the rename. A write that skips it
+      # works in every test and comes back as a file full of zeros after a power
+      # cut, which is how a relay's store was lost six times on one laptop. No
+      # test can see a missing flush, so this rule is what keeps the list of
+      # files that are written safely from going stale.
+      analyze-types: true
+      forbid:
+        - pattern: ^os\.(WriteFile|Rename|CreateTemp|Create|OpenFile|Truncate)$
+          msg: write kept files with internal/durable, which flushes them to disk
 
     gocritic:
       # Style checks are opinions, and this project already has a written one.
@@ -80,6 +93,11 @@ linters:
           - gosec
           - unparam
           - errcheck
+          - forbidigo
+      # The one place allowed to call the functions the rule above forbids.
+      - path: internal/durable/
+        linters:
+          - forbidigo
 
 formatters:
   enable:
@@ -88,3 +106,6 @@ formatters:
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
+  # Every finding on a line, not only the first. With one per line, a write
+  # that another linter also flags would hide the rule above that matters most.
+  uniq-by-line: false

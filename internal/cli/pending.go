@@ -28,6 +28,15 @@ func runPending(ctx context.Context, env Env, args []string) error {
 		return err
 	}
 
+	// Said first, because it changes what "nothing is waiting" means.
+	for _, s := range resp.SetAside {
+		fmt.Fprintf(env.Stdout, "found at start: %s\n", s)
+	}
+	if len(resp.SetAside) > 0 {
+		fmt.Fprintln(env.Stdout, "what those files held is not listed below")
+		fmt.Fprintln(env.Stdout)
+	}
+
 	if len(resp.Held) == 0 {
 		fmt.Fprintln(env.Stdout, "nothing is waiting for your approval")
 		return nil

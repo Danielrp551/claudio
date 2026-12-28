@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Danielrp551/claudio/internal/ccpeer"
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // orphanIndex remembers which records this daemon's children published.
@@ -26,6 +27,11 @@ import (
 type orphanIndex struct {
 	path string
 
+	// setAside is where load moved a damaged index, and damage what was wrong
+	// with it, for the daemon to report. Both are empty when nothing was.
+	setAside string
+	damage   string
+
 	mu      sync.Mutex
 	entries map[int]orphanEntry
 }
@@ -38,7 +44,7 @@ type orphanEntry struct {
 }
 
 func newOrphanIndex(path string) (*orphanIndex, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := durable.MkdirAll(filepath.Dir(path), 0o700); !durable.Written(err) {
 		return nil, fmt.Errorf("daemon: creating the state directory: %w", err)
 	}
 	idx := &orphanIndex{path: path, entries: map[int]orphanEntry{}}
@@ -49,7 +55,12 @@ func newOrphanIndex(path string) (*orphanIndex, error) {
 }
 
 func (o *orphanIndex) load() error {
-	raw, err := os.ReadFile(o.path)
+	var raw []byte
+	err := durable.Retry(func() error {
+		var err error
+		raw, err = os.ReadFile(o.path)
+		return err
+	})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -59,11 +70,19 @@ func (o *orphanIndex) load() error {
 
 	var entries []orphanEntry
 	if err := json.Unmarshal(raw, &entries); err != nil {
-		// A corrupt index is not worth failing a start over. The cost of losing
-		// it is a few inert records that Claude Code already ignores, and the
-		// cost of refusing to start is the whole tool.
-		//
-		//nolint:nilerr // losing this file is recoverable, refusing to start is not
+		// A corrupt index is not worth failing a start over: losing it costs the
+		// records it would have cleaned up, and refusing to start costs the whole
+		// tool. But Sweep writes the index on every start, and writing over the
+		// damaged one would also lose the only list of records this tool left
+		// behind. So it is moved aside, and the daemon says so.
+		aside, serr := durable.SetAside(o.path, time.Now())
+		if serr != nil {
+			return fmt.Errorf("daemon: the ghost index at %s cannot be read (%s) and could not be set aside, "+
+				"so the connector does not start, rather than write over it. Close whatever has the file open, "+
+				"or move it away yourself, and start the connector again: %w", o.path, durable.Damage(raw), serr)
+		}
+		o.setAside = aside
+		o.damage = durable.Damage(raw)
 		return nil
 	}
 	for _, e := range entries {
@@ -84,13 +103,10 @@ func (o *orphanIndex) persistLocked() error {
 		return fmt.Errorf("daemon: encoding the ghost index: %w", err)
 	}
 
-	tmp := o.path + ".tmp"
-	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
+	// Flushed like everything else: the records this index lists are the ones
+	// a later start cleans up, and an index a power cut zeroed cleans up none.
+	if err := durable.WriteFile(o.path, blob, 0o600); !durable.Written(err) {
 		return fmt.Errorf("daemon: writing the ghost index: %w", err)
-	}
-	if err := os.Rename(tmp, o.path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("daemon: installing the ghost index: %w", err)
 	}
 	return nil
 }

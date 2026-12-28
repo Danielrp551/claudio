@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Danielrp551/claudio/internal/ccpeer"
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // The rule this file implements: a message somebody was told was accepted is
@@ -287,7 +287,7 @@ func (d *Daemon) keepVanishedPeers(want map[string]string) {
 // saveWaitingLocked writes both queues to disk, so a connector that falls over
 // while messages wait picks them up again. Called with waitMu held.
 func (d *Daemon) saveWaitingLocked() {
-	if d.opts.WaitingPath == "" {
+	if d.opts.WaitingPath == "" || d.waitingUntouchable {
 		return
 	}
 	blob, err := json.MarshalIndent(waitingFile{Inbound: d.inbound, Outbound: d.outbound}, "", "  ")
@@ -295,24 +295,59 @@ func (d *Daemon) saveWaitingLocked() {
 		d.log.Warn("could not encode the messages that are waiting", "error", err)
 		return
 	}
-	dir := filepath.Dir(d.opts.WaitingPath)
-	f, err := os.CreateTemp(dir, filepath.Base(d.opts.WaitingPath)+".tmp-*")
-	if err != nil {
-		d.log.Warn("could not save the messages that are waiting", "error", err)
-		return
-	}
-	tmp := f.Name()
-	_, werr := f.Write(blob)
-	cerr := f.Close()
-	if werr != nil || cerr != nil {
-		os.Remove(tmp)
-		d.log.Warn("could not save the messages that are waiting", "error", errors.Join(werr, cerr))
-		return
-	}
-	if err := os.Rename(tmp, d.opts.WaitingPath); err != nil {
-		os.Remove(tmp)
+	// Flushed, because these are messages their senders were told were
+	// accepted. A folder that could not be flushed afterwards still leaves the
+	// file written, which is worth a line in the log and nothing more.
+	// A folder that could not be flushed is logged by the hook the command
+	// installed, once.
+	if err := durable.WriteFile(d.opts.WaitingPath, blob, 0o600); !durable.Written(err) {
 		d.log.Warn("could not save the messages that are waiting", "error", err)
 	}
+}
+
+// leaveWaitingAlone makes this run keep its queue of waiting messages in memory
+// only, and says so, because the file on disk holds something this run could
+// not read and must not replace.
+func (d *Daemon) leaveWaitingAlone(why string) {
+	d.waitMu.Lock()
+	d.waitingUntouchable = true
+	d.waitMu.Unlock()
+
+	d.log.Error("the messages a previous run left waiting are in a file this run cannot use; "+
+		"it is left as it is, and this run keeps waiting messages in memory only",
+		"path", d.opts.WaitingPath, "reason", why)
+	d.noteFile(fmt.Sprintf("the messages a previous run left waiting, at %s: %s. "+
+		"The file is left as it is, and until the connector is started again with it readable or moved away, "+
+		"messages waiting now are kept in memory only, and saved on the way out in a file of their own",
+		d.opts.WaitingPath, strings.TrimSuffix(why, ".")))
+}
+
+// keepQueueOfThisRun saves, on the way out, the messages a run kept in memory
+// only because the file of waiting messages could not be used. Their senders
+// were told they were accepted, so they are not dropped: they go to a new file
+// beside the one left alone, which never replaces anything, and the log says
+// where and how many. A person, or the next start once the file is readable,
+// takes it from there.
+func (d *Daemon) keepQueueOfThisRun() {
+	d.waitMu.Lock()
+	defer d.waitMu.Unlock()
+	if !d.waitingUntouchable || len(d.inbound)+len(d.outbound) == 0 {
+		return
+	}
+
+	n := len(d.inbound) + len(d.outbound)
+	path := d.opts.WaitingPath + ".run-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	blob, err := json.MarshalIndent(waitingFile{Inbound: d.inbound, Outbound: d.outbound}, "", "  ")
+	if err == nil {
+		err = durable.CreateFile(path, blob, 0o600)
+	}
+	if !durable.Written(err) {
+		d.log.Error("messages that were waiting are lost: they were kept in memory only, and saving them on the way out failed",
+			"count", n, "error", err)
+		return
+	}
+	d.log.Error("messages that were waiting were kept in memory only this run, and are saved on the way out in a file of their own",
+		"count", n, "path", path, "leftAlone", d.opts.WaitingPath)
 }
 
 // loadWaiting restores what a previous run left waiting.
@@ -320,17 +355,32 @@ func (d *Daemon) loadWaiting() {
 	if d.opts.WaitingPath == "" {
 		return
 	}
-	raw, err := os.ReadFile(d.opts.WaitingPath)
+	var raw []byte
+	err := durable.Retry(func() error {
+		var err error
+		raw, err = os.ReadFile(d.opts.WaitingPath)
+		return err
+	})
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	if err != nil {
-		d.log.Warn("could not read the messages a previous run left waiting", "error", err)
+		// The file may hold good messages this run cannot read. Writing it
+		// later would replace them, so this run leaves it alone.
+		d.leaveWaitingAlone("cannot be read: " + err.Error())
 		return
 	}
 	var f waitingFile
 	if err := json.Unmarshal(raw, &f); err != nil {
-		d.log.Warn("could not read the messages a previous run left waiting", "error", err)
+		// Starting with an empty queue is right, but the next save would write
+		// over this file, and the messages in it, which their senders were told
+		// were accepted, would be gone without a trace. So it is moved aside.
+		aside, serr := durable.SetAside(d.opts.WaitingPath, time.Now())
+		if serr != nil {
+			d.leaveWaitingAlone(durable.Damage(raw) + ", and it could not be set aside: " + serr.Error())
+			return
+		}
+		d.noteSetAside("the messages a previous run left waiting", d.opts.WaitingPath, aside, durable.Damage(raw))
 		return
 	}
 

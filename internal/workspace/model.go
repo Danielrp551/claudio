@@ -125,12 +125,17 @@ func (i Invitation) Unusable(now time.Time) string {
 // Machine is one computer belonging to a person. It is the thing that runs a
 // connector and the thing that goes offline.
 type Machine struct {
-	ID               string    `json:"id"`
-	MemberID         string    `json:"memberId"`
-	Hostname         string    `json:"hostname"`
-	OS               string    `json:"os"`
-	ConnectorVersion string    `json:"connectorVersion"`
-	LastSeen         time.Time `json:"lastSeen"`
+	ID               string `json:"id"`
+	MemberID         string `json:"memberId"`
+	Hostname         string `json:"hostname"`
+	OS               string `json:"os"`
+	ConnectorVersion string `json:"connectorVersion"`
+
+	// LastSeen is when the machine last reported a change, not when it last
+	// reported: the relay leaves the store alone when nothing changed. Nothing
+	// reads it today. Anything that prunes by it some day must not take the
+	// stored value for a heartbeat.
+	LastSeen time.Time `json:"lastSeen"`
 }
 
 // Session is a Claude Code session somebody has chosen to expose.
@@ -147,9 +152,11 @@ type Session struct {
 	// cannot be told apart, which is a real situation. See ADR-0007.
 	Profile string `json:"profile,omitempty"`
 
-	Name     string    `json:"name"`
-	CWD      string    `json:"cwd,omitempty"`
-	Status   string    `json:"status"`
+	Name   string `json:"name"`
+	CWD    string `json:"cwd,omitempty"`
+	Status string `json:"status"`
+
+	// LastSeen is when this session last changed, as for Machine.LastSeen.
 	LastSeen time.Time `json:"lastSeen"`
 }
 

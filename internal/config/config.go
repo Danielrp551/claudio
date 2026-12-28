@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/Danielrp551/claudio/internal/daemon"
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // File names inside the configuration directory.
@@ -87,15 +88,25 @@ func Load() (Config, error) {
 	}
 	c := Config{dir: dir}
 
-	raw, err := os.ReadFile(filepath.Join(dir, FileConfig))
+	path := filepath.Join(dir, FileConfig)
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return c.withDefaults(), nil
 	}
 	if err != nil {
-		return Config{}, fmt.Errorf("config: reading the configuration: %w", err)
+		return Config{}, fmt.Errorf("config: reading %s: %w", path, err)
 	}
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return Config{}, fmt.Errorf("config: parsing the configuration: %w", err)
+		// Every command reads this file, join included, so the way out has to be
+		// in the message. Starting from defaults instead would quietly drop the
+		// trust limits this person set, and trust everybody at the default level.
+		return Config{}, fmt.Errorf("config: the configuration at %s cannot be read: %s. "+
+			"Nothing was changed. Move it aside and join again, with an invitation that is still usable and "+
+			"the relay's address: this machine's identity is kept, so it is the same membership. Then apply "+
+			"claudio expose, claudio trust and claudio policy again, and any session folders or machine name you had set by hand. The sessions "+
+			"you shared, the trust limits you set, the peer policy, the session folders, the log level and the "+
+			"machine name were in this file, and until you do, everybody is trusted at the workspace's default: %w",
+			path, durable.Damage(raw), err)
 	}
 	c.dir = dir
 	return c.withDefaults(), nil
@@ -136,7 +147,7 @@ func (c Config) Save() error {
 			return err
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := durable.MkdirAll(dir, 0o700); !durable.Written(err) {
 		return fmt.Errorf("config: creating %s: %w", dir, err)
 	}
 
@@ -146,13 +157,8 @@ func (c Config) Save() error {
 	}
 
 	path := filepath.Join(dir, FileConfig)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
-		return fmt.Errorf("config: writing the configuration: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("config: installing the configuration: %w", err)
+	if err := durable.WriteFile(path, blob, 0o600); !durable.Written(err) {
+		return fmt.Errorf("config: writing %s: %w", path, err)
 	}
 	return nil
 }

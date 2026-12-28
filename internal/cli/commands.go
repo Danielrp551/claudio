@@ -18,6 +18,7 @@ import (
 	"github.com/Danielrp551/claudio/internal/ccpeer"
 	"github.com/Danielrp551/claudio/internal/config"
 	"github.com/Danielrp551/claudio/internal/daemon"
+	"github.com/Danielrp551/claudio/internal/durable"
 	"github.com/Danielrp551/claudio/internal/identity"
 	"github.com/Danielrp551/claudio/internal/relay"
 	"github.com/Danielrp551/claudio/internal/transport"
@@ -41,6 +42,9 @@ func runDaemon(ctx context.Context, env Env, args []string) error {
 		return err
 	}
 	log := newLogger(env.Stderr, cmpOr(*level, cfg.LogLevel))
+	durable.ReportNotFlushed(func(err error) {
+		log.Warn("a file was written, but the folder holding it could not be flushed to disk", "error", err)
+	})
 
 	id, err := loadIdentity()
 	if err != nil {
@@ -140,6 +144,9 @@ func runRelay(ctx context.Context, env Env, args []string) error {
 		return err
 	}
 	log := newLogger(env.Stderr, *level)
+	durable.ReportNotFlushed(func(err error) {
+		log.Warn("a file was written, but the folder holding it could not be flushed to disk", "error", err)
+	})
 
 	server := &http.Server{
 		Addr:              *addr,
@@ -701,6 +708,9 @@ func runStatus(ctx context.Context, env Env, _ []string) error {
 	if status.Degraded != "" {
 		fmt.Fprintf(env.Stdout, "degraded      %s\n", status.Degraded)
 	}
+	for _, s := range status.SetAside {
+		fmt.Fprintf(env.Stdout, "found damaged %s\n", s)
+	}
 	fmt.Fprintf(env.Stdout, "relay         %s\n", describeTransport(status.Transport))
 	fmt.Fprintf(env.Stdout, "mode          %s, up to %d native peers\n",
 		status.Policy.Mode, status.Policy.Cap())
@@ -848,7 +858,11 @@ func readStatus() (daemon.Status, error) {
 	}
 	var s daemon.Status
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return daemon.Status{}, fmt.Errorf("claudio: the status file is unreadable: %w", err)
+		// The one file the connector does not flush to disk, because it rewrites
+		// it every two seconds. A damaged one is gone two seconds after a start.
+		return daemon.Status{}, fmt.Errorf("claudio: the status file at %s cannot be read: %s. "+
+			"The connector rewrites it every two seconds while it runs, so start it, or wait a moment: %w",
+			path, durable.Damage(raw), err)
 	}
 	return s, nil
 }

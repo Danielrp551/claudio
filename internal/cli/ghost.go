@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/Danielrp551/claudio/internal/durable"
 	"github.com/Danielrp551/claudio/internal/ghost"
 )
 
@@ -23,10 +24,15 @@ func runGhost(ctx context.Context, env Env, args []string) error {
 		return err
 	}
 
+	log := newLogger(env.Stderr, *level)
+	durable.ReportNotFlushed(func(err error) {
+		log.Warn("a file was written, but the folder holding it could not be flushed to disk", "error", err)
+	})
+
 	return ghost.Run(ctx, ghost.Config{
 		In:        env.Stdin,
 		Out:       env.Stdout,
-		Logger:    newLogger(env.Stderr, *level),
+		Logger:    log,
 		Heartbeat: durationOr(*heartbeat, ghost.DefaultHeartbeat),
 	})
 }

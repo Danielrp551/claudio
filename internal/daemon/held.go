@@ -9,6 +9,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // heldLimit is how many withheld messages are kept.
@@ -40,15 +42,26 @@ type heldStore struct {
 	mu      sync.Mutex
 	Items   []Held `json:"items"`
 	Dropped int    `json:"dropped,omitempty"`
+
+	// setAside is where a damaged file was moved when this store was read, and
+	// damage what was wrong with it, for the daemon to report.
+	setAside string
+	damage   string
 }
 
+// newHeldStore reads what a previous run held for approval.
 func newHeldStore(path string) (*heldStore, error) {
 	h := &heldStore{path: path}
 	if path == "" {
 		return h, nil
 	}
 
-	raw, err := os.ReadFile(path)
+	var raw []byte
+	err := durable.Retry(func() error {
+		var err error
+		raw, err = os.ReadFile(path)
+		return err
+	})
 	if errors.Is(err, os.ErrNotExist) {
 		return h, nil
 	}
@@ -58,8 +71,17 @@ func newHeldStore(path string) (*heldStore, error) {
 	if err := json.Unmarshal(raw, h); err != nil {
 		// A held file that cannot be read is worth reporting and worth starting
 		// over from, because refusing to run would take the whole connector down
-		// over messages nobody has seen.
-		return h, fmt.Errorf("daemon: parsing held messages, starting empty: %w", err)
+		// over messages nobody has seen. Starting over must not write over it,
+		// though: the next message held would replace it, and whatever it held
+		// would be gone for good. So it is moved aside first.
+		aside, serr := durable.SetAside(path, time.Now())
+		if serr != nil {
+			return nil, fmt.Errorf("daemon: the held messages at %s cannot be read (%s) "+
+				"and could not be set aside, so the connector does not start, rather than write over it. "+
+				"Close whatever has the file open, or move it away yourself, and start the connector again: %w",
+				path, durable.Damage(raw), serr)
+		}
+		return &heldStore{path: path, setAside: aside, damage: durable.Damage(raw)}, nil
 	}
 	return h, nil
 }
@@ -105,11 +127,17 @@ func (h *heldStore) List() ([]Held, int) {
 	return out, h.Dropped
 }
 
+// persistLocked writes the held messages to disk, flushed, so a power cut does
+// not take messages somebody was told are waiting for approval.
+//
+// A folder that could not be flushed after the rename still leaves the file
+// written. Reporting that as a failure would make deliver send the message to
+// the waiting queue as well, and it would come back held twice.
 func (h *heldStore) persistLocked() error {
 	if h.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
+	if err := durable.MkdirAll(filepath.Dir(h.path), 0o700); !durable.Written(err) {
 		return fmt.Errorf("daemon: creating the state directory: %w", err)
 	}
 
@@ -117,28 +145,8 @@ func (h *heldStore) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("daemon: encoding held messages: %w", err)
 	}
-
-	f, err := os.CreateTemp(filepath.Dir(h.path), filepath.Base(h.path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("daemon: creating a temporary file: %w", err)
-	}
-	tmp := f.Name()
-	if _, err := f.Write(blob); err != nil {
-		_ = f.Close()
-		os.Remove(tmp)
+	if err := durable.WriteFile(h.path, blob, 0o600); !durable.Written(err) {
 		return fmt.Errorf("daemon: writing held messages: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, h.path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("daemon: installing held messages: %w", err)
 	}
 	return nil
 }

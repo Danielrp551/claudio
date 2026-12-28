@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+
+	"github.com/Danielrp551/claudio/internal/durable"
 )
 
 // Usage is printed for help and for an empty command line.
@@ -83,6 +85,14 @@ func Run(ctx context.Context, env Env, args []string) error {
 	}
 
 	name, rest := args[0], args[1:]
+
+	// A command that writes a file and cannot flush the folder holding it
+	// carries on, because the file is in place, but says so. It is rare and can
+	// be a disk that is failing. The daemon, the relay and the ghost replace
+	// this with their logger.
+	durable.ReportNotFlushed(func(err error) {
+		fmt.Fprintf(env.Stderr, "claudio: warning: %v\n", err)
+	})
 
 	switch name {
 	case "version":
